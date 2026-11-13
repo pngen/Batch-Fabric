@@ -5,7 +5,11 @@ namespace batch_fabric {
 FairnessController::FairnessController(const FairnessPolicy& policy) : policy_(policy) {}
 
 void FairnessController::note_submission(TenantId t, std::uint64_t work) {
-  outstanding_[t] += work;
+  // Submitted work is pending, not outstanding. It becomes outstanding when it
+  // is placed in a batch (note_placed) and stops being so when it leaves it
+  // (note_completed); counting it here as well would count it twice and never
+  // give it back.
+  pending_[t] += work;
 }
 
 void FairnessController::note_placed(TenantId t, std::uint64_t work) {

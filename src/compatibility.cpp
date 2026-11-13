@@ -8,6 +8,9 @@ CompatibilityDecision evaluate_compatibility(const ModelDescriptor& a,
   // Field-by-field, ordered by correctness importance. Returns the first
   // incompatibility found so the caller gets a precise, explainable reason.
   if (a.model != b.model) return CompatibilityDecision::incompatible_model;
+  // The tokenizer is part of the compatibility key, so two descriptors that
+  // differ in it are never reported compatible. It is the model's vocabulary.
+  if (a.tokenizer != b.tokenizer) return CompatibilityDecision::incompatible_model;
   if (a.revision != b.revision) return CompatibilityDecision::incompatible_revision;
   if (a.adapter != b.adapter) return CompatibilityDecision::incompatible_adapter;
   if (a.phase != b.phase) return CompatibilityDecision::incompatible_phase;

@@ -157,7 +157,12 @@ class CompatibilityKey {
     return !(a == b);
   }
   bool is_null() const noexcept {
-    return digest_[0] == 0 && digest_[2] == 0;  // cheap non-colliding null check
+    // Null is the all-zero digest. A real key can have any two of its bytes
+    // zero, so every byte is looked at.
+    for (auto byte : digest_) {
+      if (byte != 0) return false;
+    }
+    return true;
   }
 
  private:

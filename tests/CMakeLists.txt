@@ -10,11 +10,17 @@ add_executable(test_adversarial test_adversarial.cpp)
 target_link_libraries(test_adversarial PRIVATE BatchFabric)
 add_test(NAME test_adversarial COMMAND test_adversarial)
 
-add_executable(test_cuda test_cuda.cpp)
-target_link_libraries(test_cuda PRIVATE BatchFabric)
+# The CUDA test needs the CUDA executor and the CUDA runtime headers, so it is
+# only built when the CUDA executor is.
 if(BATCH_FABRIC_BUILD_CUDA)
+  add_executable(test_cuda test_cuda.cpp)
+  target_link_libraries(test_cuda PRIVATE BatchFabric)
   add_test(NAME test_cuda COMMAND test_cuda)
 endif()
+
+add_executable(test_invariants test_invariants.cpp)
+target_link_libraries(test_invariants PRIVATE BatchFabric)
+add_test(NAME test_invariants COMMAND test_invariants)
 
 add_executable(test_multiprocess test_multiprocess.cpp)
 target_link_libraries(test_multiprocess PRIVATE BatchFabric)
