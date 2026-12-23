@@ -13,6 +13,8 @@
 #include <windows.h>
 #else
 #include <cstdio>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace batch_fabric {
@@ -72,7 +74,7 @@ bool read_descriptor(ByteReader& r, ModelDescriptor& d) {
   if (!r.u8(phase) || !r.u8(dtype) || !r.u8(backend) || !r.u8(mode) || !r.u8(dbackend))
     return false;
   if (!enum_ok(phase, 1) || !enum_ok_unknown(dtype, 4) || !enum_ok_unknown(backend, 4) ||
-      !enum_ok_unknown(mode, 3) || !enum_ok_unknown(dbackend, 4))
+      !enum_ok_unknown(mode, 2) || !enum_ok_unknown(dbackend, 4))
     return false;
   if (!r.u32(cmaj) || !r.u32(cmin) || !r.u64(mem)) return false;
   std::string shape, sampling;
@@ -224,8 +226,19 @@ Result<void> PersistenceStore::save(const PersistedRuntime& rt, const std::strin
       return Result<void>::err(ErrorCode::persistence_failure, "cannot open temp state file");
     out.write(reinterpret_cast<const char*>(w.data().data()),
               static_cast<std::streamsize>(w.data().size()));
-    if (!out) return Result<void>::err(ErrorCode::persistence_failure, "write failed during save");
-    out.flush();
+    out.close();  // writes what the stream still holds, which can fail as well
+    if (!out) {
+      std::remove(tmp.c_str());
+      return Result<void>::err(ErrorCode::persistence_failure, "write failed during save");
+    }
+  }
+  // On the disk before it takes the place of the state that is there.
+  const int fd = ::open(tmp.c_str(), O_WRONLY);
+  const bool flushed = fd >= 0 && ::fsync(fd) == 0;
+  if (fd >= 0) ::close(fd);
+  if (!flushed) {
+    std::remove(tmp.c_str());
+    return Result<void>::err(ErrorCode::persistence_failure, "flush failed during save");
   }
   if (std::rename(tmp.c_str(), path.c_str()) != 0)
     return Result<void>::err(ErrorCode::persistence_failure, "rename failed during save");
@@ -438,6 +451,9 @@ Result<PersistedRuntime> PersistenceStore::parse(const std::vector<std::uint8_t>
                           p.state == RequestState::sealed || p.state == RequestState::dispatched ||
                           p.state == RequestState::running;
     if (in_batch && placed.count(p.id) == 0) return Result<PersistedRuntime>::err(ErrorCode::corruption, "request in a batch that does not hold it");
+    // Waiting and in a batch at once, it would be placed a second time.
+    if (!in_batch && !is_request_terminal(p.state) && placed.count(p.id) != 0)
+      return Result<PersistedRuntime>::err(ErrorCode::corruption, "waiting request in a batch");
   }
 
   if (r.remaining() != 32) return Result<PersistedRuntime>::err(ErrorCode::corruption, "trailing garbage");

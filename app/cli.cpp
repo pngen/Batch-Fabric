@@ -169,7 +169,12 @@ void run_submit(std::vector<std::string>& args, const std::string& state) {
   m.descriptor.model = ModelIdentity(arg_value(args, "--model").empty() ? "m" : arg_value(args, "--model"));
   m.descriptor.revision = ModelRevision(arg_value(args, "--rev").empty() ? "r" : arg_value(args, "--rev"));
   m.descriptor.adapter = AdapterIdentity("base");
-  auto ph = parse_phase(arg_value(args, "--phase"));
+  const std::string phase = arg_value(args, "--phase");
+  auto ph = parse_phase(phase);
+  if (!ph && !phase.empty()) {
+    std::fprintf(stderr, "--phase needs prefill or decode, not '%s'\n", phase.c_str());
+    std::exit(2);
+  }
   m.descriptor.phase = ph.value_or(Phase::prefill);
   m.descriptor.dtype = Dtype::float16;
   m.descriptor.backend = Backend::cpu;

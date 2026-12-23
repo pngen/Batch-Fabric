@@ -110,13 +110,16 @@ int main(int argc, char** argv) {
       });
       for (const auto& candidate : order) {
         WorkerSlot slot;
+        Result<BatchExecution> pd;
         {
+          // One step: a worker that registers again under the same boot in
+          // between would be charged with a batch its old connection was sent.
           std::lock_guard<std::mutex> g(mu);
           auto it = workers.find(candidate.second);
           if (it == workers.end()) continue;
           slot = it->second;
+          pd = fabric.prepare_dispatch(bid, candidate.second, slot.boot);
         }
-        auto pd = fabric.prepare_dispatch(bid, candidate.second, slot.boot);
         if (!pd.ok()) {
           if (pd.error().code() == ErrorCode::batch_too_large || pd.error().code() == ErrorCode::stale_worker) continue;
           break;  // nothing of it is left to run
@@ -151,13 +154,9 @@ int main(int argc, char** argv) {
     }
   });
 
-  // Ends the accept loop, which is waiting for a connection.
   const auto stop = [&] {
     running = false;
     wake();
-    Channel last;
-    Error e;
-    (void)last.connect("127.0.0.1", server.port(), e);
   };
 
   std::list<std::shared_ptr<Conn>> conns;
@@ -165,6 +164,7 @@ int main(int argc, char** argv) {
     for (auto it = conns.begin(); it != conns.end();) {
       if ((*it)->done) { (*it)->thread.join(); it = conns.erase(it); } else { ++it; }
     }
+    if (!server.wait(50)) continue;  // sees a stop without needing another connection
     Error ae;
     Channel* accepted = server.accept(ae);
     if (!accepted) {

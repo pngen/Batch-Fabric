@@ -19,6 +19,7 @@ constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
 #include <arpa/inet.h>
 #include <cerrno>
 #include <netinet/in.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -311,6 +312,16 @@ Channel* Server::accept(Error& err) {
   ch->handle_ = reinterpret_cast<void*>(static_cast<std::intptr_t>(s));
   ch->valid_ = true;
   return ch;
+}
+
+bool Server::wait(int milliseconds) const {
+  if (!valid_) return false;
+  SocketHandle s = static_cast<SocketHandle>(reinterpret_cast<std::intptr_t>(handle_));
+  fd_set ready;
+  FD_ZERO(&ready);
+  FD_SET(s, &ready);
+  timeval limit{milliseconds / 1000, (milliseconds % 1000) * 1000};
+  return ::select(static_cast<int>(s) + 1, &ready, nullptr, nullptr, &limit) > 0;
 }
 
 void Server::close() {

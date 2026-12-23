@@ -86,7 +86,12 @@ struct DeviceCapability {
     return min_memory_bytes >= requirement.min_memory_bytes;
   }
 
-  bool req_mismatch(const DeviceCapability&) const noexcept { return false; }
+  // Any device meets a requirement for a CPU, which is also what a requirement
+  // that names no device asks for.
+  bool req_mismatch(const DeviceCapability& requirement) const noexcept {
+    return requirement.backend != backend && requirement.backend != Backend::cpu &&
+           requirement.backend != Backend::unknown && backend != Backend::unknown;
+  }
 
   friend bool operator==(const DeviceCapability& a, const DeviceCapability& b) noexcept {
     return a.backend == b.backend && a.compute_major == b.compute_major &&

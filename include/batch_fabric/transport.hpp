@@ -76,6 +76,8 @@ class Server {
   // it is not offered to the network.
   bool bind(std::uint16_t port, Error& err);
   Channel* accept(Error& err);  // returns a heap channel, or nullptr
+  // Waits up to this long for a connection to accept.
+  bool wait(int milliseconds) const;
   void close();
   std::uint16_t port() const { return port_; }
 

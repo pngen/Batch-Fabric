@@ -23,6 +23,9 @@
 #endif
 #include <windows.h>
 #endif
+#ifdef __linux__
+#include <unistd.h>
+#endif
 
 #define NEED(cond)                                                              \
   do {                                                                          \
@@ -86,13 +89,18 @@ class FunctionExecutor final : public IExecutor {
   std::string name() const override { return "function"; }
   const ExecutorCapability& capability() const override { return cap_; }
   Result<Members> execute(const BatchExecution& batch) override { return run_(batch); }
-  bool cancel(const BatchId&) noexcept override { ++cancels; return true; }
+  bool cancel(const BatchId&) noexcept override {
+    ++cancels;
+    if (on_cancel) on_cancel();
+    return true;
+  }
   static Members all(const BatchExecution& b) {
     Members out;
     for (const auto& m : b.members) out.push_back(MemberResult{m.request, m.attempt, "ok"});
     return out;
   }
   std::atomic<int> cancels{0};
+  std::function<void()> on_cancel;
 
  private:
   ExecutorCapability cap_ = local_cap();
@@ -268,6 +276,52 @@ void s_a_retry_does_not_hide_a_batch() {
   CHECK_EQ(rig.f().tick().sealed_batches.size(), 1);
 }
 
+void s_a_batch_fits_a_worker_in_every_measure() {
+  ExecutorCapability narrow = remote_cap(5);
+  narrow.max_tokens = 20;  // a request has 15
+  const auto all_can_go = [](Rig& rig, std::size_t members) {
+    for (const auto& id : rig.f().sealed()) {
+      auto pd = rig.f().prepare_dispatch(id, WorkerId(5), WorkerBootId(1));
+      CHECK(pd.ok());
+      if (pd.ok()) members -= pd.value().members.size();
+    }
+    CHECK_EQ(members, 0);
+  };
+  Rig rig(base_policy());
+  NEED(rig.f().register_worker(WorkerId(5), WorkerBootId(1), narrow).ok());
+  for (int i = 0; i < 2; ++i) { rig.submit(meta("r", TenantId(1))); (void)rig.f().tick(); }
+  CHECK_EQ(rig.f().stats().batches_merged, 0);
+  all_can_go(rig, 2);
+
+  Rig late(base_policy());  // the batch is there before the worker
+  for (int i = 0; i < 3; ++i) late.submit(meta("r", TenantId(1)));
+  NEED(late.f().tick().sealed_batches.size() == 1);
+  NEED(late.f().register_worker(WorkerId(5), WorkerBootId(1), narrow).ok());
+  (void)late.f().tick();
+  all_can_go(late, 3);
+}
+
+void s_a_retry_keeps_the_headroom() {
+  BatchPolicy p = base_policy();
+  p.retry.retry_deadline_gap_ns = 5 * k_ms;
+  Rig rig(p, k_ms);
+  NEED(rig.f().register_worker(WorkerId(5), WorkerBootId(1), remote_cap(5)).ok());
+  RequestMetadata m = meta("r", TenantId(1));
+  m.deadline.absolute_ns = 10 * k_ms;
+  const RequestId id = rig.submit(m);
+  auto rep = rig.f().tick();
+  NEED(rep.sealed_batches.size() == 1);
+  auto pd = rig.f().prepare_dispatch(rep.sealed_batches.front(), WorkerId(5), WorkerBootId(1));
+  NEED(pd.ok());
+  rig.clock->set(8 * k_ms);
+  BatchCompletion c = completion_for(pd.value(), 5);
+  c.members.push_back(outcome(pd.value().members.front(), CompletionStatus::retryable_failure));
+  NEED(rig.f().complete(c).ok());
+  CHECK(rig.request(id).state == RequestState::failed);  // 2 ms are left, 5 are needed
+  CHECK(!rig.f().retry(id).ok());
+  CHECK_EQ(rig.request(id).attempt_number, 1);
+}
+
 void s_reports_are_filled_in() {
   BatchPolicy p = base_policy();
   Rig rig(p);
@@ -312,6 +366,52 @@ void s_a_running_batch_blocks_nobody() {
   CHECK(rig.batch(rep.sealed_batches.front()).state == BatchState::completed);
 }
 
+void s_an_executor_told_to_stop_can_use_the_runtime() {
+  Rig rig(base_policy());
+  const RequestId id = rig.submit(meta("r", TenantId(1)));
+  auto rep = rig.f().tick();
+  NEED(rep.sealed_batches.size() == 1);
+  std::atomic<bool> done{false};
+  bool answered = false;
+  std::thread user;
+  FunctionExecutor exec([&](const BatchExecution& b) {
+    (void)rig.f().cancel(id, CancellationReason::client_request);
+    return Result<Members>::ok(FunctionExecutor::all(b));
+  });
+  exec.on_cancel = [&] {
+    user = std::thread([&] { (void)rig.f().stats(); done = true; });
+    for (int i = 0; i < 200 && !done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    answered = done;
+  };
+  CHECK(rig.f().dispatch_and_run(rep.sealed_batches.front(), exec).ok());
+  NEED(user.joinable());
+  user.join();
+  CHECK(answered);  // cancel() was called with the runtime's lock held
+}
+
+void s_a_run_waits_for_a_cancel_in_its_executor() {
+  Rig rig(base_policy());
+  const RequestId id = rig.submit(meta("r", TenantId(1)));
+  auto rep = rig.f().tick();
+  NEED(rep.sealed_batches.size() == 1);
+  std::atomic<bool> inside{false}, left{false};
+  std::thread canceller;
+  FunctionExecutor exec([&](const BatchExecution& b) {
+    canceller = std::thread([&] { (void)rig.f().cancel(id, CancellationReason::client_request); });
+    while (!inside) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return Result<Members>::ok(FunctionExecutor::all(b));
+  });
+  exec.on_cancel = [&] {
+    inside = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    left = true;
+  };
+  (void)rig.f().dispatch_and_run(rep.sealed_batches.front(), exec);
+  CHECK(left);  // the caller may destroy the executor now
+  NEED(canceller.joinable());
+  canceller.join();
+}
+
 void s_an_executor_that_fails_loses_nothing() {
   Rig rig(base_policy());
   const RequestId id = rig.submit(meta("r", TenantId(1)));
@@ -340,6 +440,18 @@ void s_a_lesser_device_does_not_support_a_batch() {
   CHECK(cap.supports(d, 1, 1, 1, 1));
   cap.device.min_memory_bytes = 999;
   CHECK(!cap.supports(d, 1, 1, 1, 1));
+  // Nor does another kind of device, whatever its numbers are.
+  d = meta("r", TenantId(1)).descriptor;
+  d.backend = Backend::unknown;
+  cap.backend = Backend::cuda;
+  cap.device.backend = Backend::cuda;
+  cap.device.compute_major = 12;
+  CHECK(cap.supports(d, 1, 1, 1, 1));  // it names no device
+  d.device.backend = Backend::rocm;
+  d.device.compute_major = 9;
+  CHECK(!cap.supports(d, 1, 1, 1, 1));
+  cap.device.backend = Backend::rocm;
+  CHECK(cap.supports(d, 1, 1, 1, 1));
 }
 
 void s_events_come_from_many_threads() {
@@ -468,6 +580,23 @@ void s_an_inconsistent_file_is_refused() {
   CHECK(!accepts([](PersistedRuntime& rt) { rt.next_request = 1; }));                   // the id would be given out again
   CHECK(!accepts([](PersistedRuntime& rt) { rt.batches[0].members.clear(); }));         // a member of a batch without it
   CHECK(!accepts([](PersistedRuntime& rt) { rt.attempts.clear(); }));
+  CHECK(!accepts([](PersistedRuntime& rt) { rt.requests[0].state = RequestState::waiting; }));  // it would be placed twice
+  CHECK(!accepts([](PersistedRuntime& rt) { rt.requests[0].descriptor.execution_mode = static_cast<ExecutionMode>(3); }));
+}
+
+void s_a_full_disk_keeps_the_state() {
+#ifdef __linux__
+  Rig rig(base_policy());
+  NEED(rig.f().persist_to(k_state).ok());
+  rig.submit(meta("r", TenantId(1)));
+  const std::string tmp = std::string(k_state) + ".tmp";
+  std::remove(tmp.c_str());
+  NEED(::symlink("/dev/full", tmp.c_str()) == 0);  // a write to it finds no space
+  CHECK(!rig.f().persist_to(k_state).ok());
+  std::remove(tmp.c_str());
+  Rig next(base_policy());
+  CHECK(next.f().recover_from(k_state).ok());
+#endif
 }
 
 void s_a_state_file_in_use_is_replaced_after_it() {
@@ -503,6 +632,7 @@ void s_a_damaged_state_is_not_replaced() {
   CHECK(cli("submit --in 10" + state) == 0);
   CHECK(cli("cancel --request 77" + state) != 0);
   CHECK(cli("cancel --request 1x" + state) != 0);
+  CHECK(cli("submit --in 10 --phase decoder" + state) != 0);
   CHECK(cli("submit --in 10 --state no/such/folder/x.bfstate") != 0);
   CHECK(cli("no_such_command") != 0);
   std::remove("_bf_regression_out.txt");
@@ -699,8 +829,12 @@ const Scenario k_scenarios[] = {
     {"every_wait_limit_holds", s_every_wait_limit_holds},
     {"a_late_member_keeps_its_wait", s_a_late_member_keeps_its_wait},
     {"a_retry_does_not_hide_a_batch", s_a_retry_does_not_hide_a_batch},
+    {"a_batch_fits_a_worker_in_every_measure", s_a_batch_fits_a_worker_in_every_measure},
+    {"a_retry_keeps_the_headroom", s_a_retry_keeps_the_headroom},
     {"reports_are_filled_in", s_reports_are_filled_in},
     {"a_running_batch_blocks_nobody", s_a_running_batch_blocks_nobody},
+    {"an_executor_told_to_stop_can_use_the_runtime", s_an_executor_told_to_stop_can_use_the_runtime},
+    {"a_run_waits_for_a_cancel_in_its_executor", s_a_run_waits_for_a_cancel_in_its_executor},
     {"an_executor_that_fails_loses_nothing", s_an_executor_that_fails_loses_nothing},
     {"a_lesser_device_does_not_support_a_batch", s_a_lesser_device_does_not_support_a_batch},
     {"events_come_from_many_threads", s_events_come_from_many_threads},
@@ -710,6 +844,7 @@ const Scenario k_scenarios[] = {
     {"a_clock_that_starts_over_keeps_waits_and_deadlines", s_a_clock_that_starts_over_keeps_waits_and_deadlines},
     {"what_is_saved_can_be_loaded", s_what_is_saved_can_be_loaded},
     {"an_inconsistent_file_is_refused", s_an_inconsistent_file_is_refused},
+    {"a_full_disk_keeps_the_state", s_a_full_disk_keeps_the_state},
     {"a_state_file_in_use_is_replaced_after_it", s_a_state_file_in_use_is_replaced_after_it},
     {"a_damaged_state_is_not_replaced", s_a_damaged_state_is_not_replaced},
     {"unknown_values_are_malformed", s_unknown_values_are_malformed},

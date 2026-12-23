@@ -50,12 +50,10 @@ std::uint64_t run_full(std::uint32_t n, std::uint32_t max_batch, std::uint64_t* 
   }
   ExecutorCapability cap; cap.worker = WorkerId(0); cap.backend = Backend::cpu;
   CpuExecutor exec(cap);
-  std::uint64_t done = 0;
   for (int iter = 0; iter < 1000; ++iter) {
     auto rep = fabric.tick();
     for (auto bid : rep.sealed_batches) {
-      auto dr = fabric.dispatch_and_run(bid, exec);
-      if (dr.ok()) done += /* count */ 0;
+      (void)fabric.dispatch_and_run(bid, exec);   // counted by stats() below
     }
     if (fabric.stats().requests_completed >= n) break;
   }

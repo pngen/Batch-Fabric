@@ -59,7 +59,7 @@ class BatchFabric {
   FormationReport tick(TimePoint now = -1);
   // Runs a sealed batch on an executor in this process. The executor runs
   // without any lock held; when every member is cancelled meanwhile, its
-  // cancel() is called, from the cancelling thread.
+  // cancel() is called, from the cancelling thread and without a lock as well.
   Result<BatchId> dispatch_and_run(const BatchId& batch, IExecutor& executor, TimePoint now = -1);
 
   // Distributed dispatch: mark a sealed batch dispatched to a worker and

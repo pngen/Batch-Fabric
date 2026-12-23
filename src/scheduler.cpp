@@ -1,6 +1,7 @@
 #include "batch_fabric/scheduler.hpp"
 #include "batch_fabric/persistence.hpp"
 #include <algorithm>
+#include <condition_variable>
 #include <exception>
 #include <map>
 #include <mutex>
@@ -122,6 +123,8 @@ class BatchFabric::Impl {
   BatchStats stats_;
   bool recovered_ = false;
   std::map<BatchId, IExecutor*> local_runs_;  // executing in this process right now
+  std::multiset<BatchId> cancelling_;         // their executors are being told to stop right now
+  std::condition_variable cancel_done_;
   FormationReport* report_ = nullptr;         // the tick in progress, told of splits and merges
   std::size_t sweep_at_ = 0;                  // number of requests at which finished ones are retired
   mutable std::mutex mu_;
@@ -318,9 +321,26 @@ class BatchFabric::Impl {
 
   // Whether a worker with this capability can take the batch as it stands.
   static bool capability_allows(const ExecutorCapability& cap, const BatchRec& b) {
-    std::uint64_t tokens = b.accum.input_tokens + b.accum.output_tokens;
-    if (tokens < b.accum.input_tokens) tokens = UINT64_MAX;
-    return cap.supports(b.descriptor, b.accum.count, tokens, b.accum.work, b.accum.memory);
+    return capability_allows(cap, b.descriptor, b.accum);
+  }
+  static bool capability_allows(const ExecutorCapability& cap, const ModelDescriptor& desc, const BatchAccum& load) {
+    std::uint64_t tokens = load.input_tokens + load.output_tokens;
+    if (tokens < load.input_tokens) tokens = UINT64_MAX;
+    return cap.supports(desc, load.count, tokens, load.work, load.memory);
+  }
+
+  // Whether this load is more than any live worker of its kind can take. With
+  // no such worker connected nothing is known, and it is not. The entry this
+  // process starts with is no worker anybody registered and does not count.
+  bool too_large_for_workers(const ModelDescriptor& desc, const BatchAccum& load) const {
+    bool any = false;
+    for (const auto& kv : workers_) {
+      if (!kv.second.live || (kv.first.is_null() && kv.second.boot.is_null())) continue;
+      if (!kv.second.cap.supports(desc, 1, 0, 0, 0)) continue;
+      if (capability_allows(kv.second.cap, desc, load)) return false;
+      any = true;
+    }
+    return any;
   }
 
   // Marks a sealed batch as handed to a worker. The authority it runs under is
@@ -771,6 +791,13 @@ class BatchFabric::Impl {
     // A merged batch that no live worker could take would only be split again.
     const std::uint32_t max_sz = max_worker_batch_size();
     if (max_sz != 0 && total > max_sz) return false;
+    BatchAccum load;
+    load.count = total;
+    load.input_tokens = a.accum.input_tokens + b.accum.input_tokens;
+    load.output_tokens = a.accum.output_tokens + b.accum.output_tokens;
+    load.work = a.accum.work + b.accum.work;
+    load.memory = a.accum.memory + b.accum.memory;
+    if (too_large_for_workers(a.descriptor, load)) return false;
     // Nor may merging give a tenant more of one batch than its share.
     const std::uint32_t share = policy_.fairness.max_contribution_per_batch;
     if (share != 0) {
@@ -782,10 +809,7 @@ class BatchFabric::Impl {
       }
     }
     return policy_.constraints.budget.allows_add(
-        0, 0, 0, 0, 0, total,
-        a.accum.input_tokens + b.accum.input_tokens,
-        a.accum.output_tokens + b.accum.output_tokens,
-        a.accum.work + b.accum.work, a.accum.memory + b.accum.memory);
+        0, 0, 0, 0, 0, total, load.input_tokens, load.output_tokens, load.work, load.memory);
   }
 
   BatchId do_merge(const BatchId& aid, const BatchId& bid, std::vector<BatchEvent>& ev) {
@@ -942,19 +966,21 @@ class BatchFabric::Impl {
       }
     }
 
-    // Sealed batches larger than the smallest live worker limit are split, and
-    // the halves split again while they are still too large.
+    // Sealed batches larger than the smallest live worker limit, or with more
+    // tokens, work or memory than any worker can take, are split, and the
+    // halves split again while they are still too large.
     const std::uint32_t max_sz = max_worker_batch_size();
-    if (max_sz != 0) {
-      bool again = true;
-      for (std::uint32_t depth = 0; again && depth < std::max<std::uint32_t>(policy_.split.max_depth, 1); ++depth) {
-        again = false;
-        const std::vector<BatchId> order = sealed_order_;
-        for (const auto& id : order) {
-          auto* b = find_batch(id);
-          if (!b || b->state != BatchState::sealed || b->accum.count <= max_sz) continue;
-          if (!do_split(id, SplitReason::worker_batch_size_constraint, now, ev).is_null()) again = true;
-        }
+    bool again = true;
+    for (std::uint32_t depth = 0; again && depth < std::max<std::uint32_t>(policy_.split.max_depth, 1); ++depth) {
+      again = false;
+      const std::vector<BatchId> order = sealed_order_;
+      for (const auto& id : order) {
+        auto* b = find_batch(id);
+        if (!b || b->state != BatchState::sealed) continue;
+        const bool too_many = max_sz != 0 && b->accum.count > max_sz;
+        if (!too_many && !too_large_for_workers(b->descriptor, b->accum)) continue;
+        const SplitReason why = too_many ? SplitReason::worker_batch_size_constraint : SplitReason::capacity_shrink;
+        if (!do_split(id, why, now, ev).is_null()) again = true;
       }
     }
   }
@@ -975,8 +1001,10 @@ class BatchFabric::Impl {
   }
 
   // ---- cancellation ----
+  // The executor in `stop`, if any, is to be told to stop once the lock is
+  // released: it may use the runtime itself.
   Result<void> do_cancel(const RequestId& id, CancellationReason reason, TimePoint now,
-                         std::vector<BatchEvent>& ev) {
+                         std::vector<BatchEvent>& ev, std::pair<BatchId, IExecutor*>& stop) {
     auto* r = find_request(id);
     if (!r) return Result<void>::err(ErrorCode::not_found, "request not found");
     if (is_request_terminal(r->state))
@@ -1022,7 +1050,10 @@ class BatchFabric::Impl {
            std::string(to_string(reason)) + " after seal");
       // Nobody waits for this batch any more: an executor that can stop does.
       auto run = local_runs_.find(b->id);
-      if (run != local_runs_.end() && all_members_reported(*b)) (void)run->second->cancel(b->id);
+      if (run != local_runs_.end() && all_members_reported(*b)) {
+        stop = {b->id, run->second};
+        cancelling_.insert(b->id);
+      }
       return Result<void>::success();
     }
     return Result<void>::err(ErrorCode::invalid_state, "cannot cancel request in this state");
@@ -1043,7 +1074,7 @@ class BatchFabric::Impl {
     std::uint32_t num = a ? a->number : 0;
     if (num >= policy_.retry.max_attempts)
       return Result<AttemptId>::err(ErrorCode::invalid_state, "retry budget exhausted");
-    if (r->meta.deadline.has_deadline() && r->meta.deadline.expired(now))
+    if (r->meta.deadline.has_deadline() && r->meta.deadline.remaining(now) <= policy_.retry.retry_deadline_gap_ns)
       return Result<AttemptId>::err(ErrorCode::deadline_expired, "deadline impossible for retry");
     AttemptId na = na_();
     AttemptRec& na_rec = attempts_[na];
@@ -1634,9 +1665,16 @@ Result<void> BatchFabric::cancel(const RequestId& request, CancellationReason re
   TimePoint t = resolve_now(impl_->clock_, now);
   std::vector<BatchEvent> ev;
   Result<void> r;
+  std::pair<BatchId, IExecutor*> stop{BatchId(), nullptr};
   {
     std::lock_guard<std::mutex> g(impl_->mu_);
-    r = impl_->do_cancel(request, reason, t, ev);
+    r = impl_->do_cancel(request, reason, t, ev, stop);
+  }
+  if (stop.second != nullptr) {
+    (void)stop.second->cancel(stop.first);
+    std::lock_guard<std::mutex> g(impl_->mu_);
+    impl_->cancelling_.erase(impl_->cancelling_.find(stop.first));
+    impl_->cancel_done_.notify_all();
   }
   for (const auto& e : ev) impl_->events_->emit(e);
   return r;
@@ -1751,8 +1789,10 @@ Result<BatchId> BatchFabric::dispatch_and_run(const BatchId& batch, IExecutor& e
   }
   Result<BatchId> r;
   {
-    std::lock_guard<std::mutex> g(impl_->mu_);
+    std::unique_lock<std::mutex> g(impl_->mu_);
     r = impl_->finish_local(exec, std::move(result), resolve_now(impl_->clock_, now), ev);
+    // The caller may destroy the executor next, so a cancel() still in it ends first.
+    impl_->cancel_done_.wait(g, [&] { return impl_->cancelling_.count(exec.batch) == 0; });
   }
   for (const auto& e : ev) impl_->events_->emit(e);
   return r;
