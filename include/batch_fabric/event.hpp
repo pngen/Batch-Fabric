@@ -3,6 +3,7 @@
 #include "batch_fabric/enums.hpp"
 #include "batch_fabric/id.hpp"
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -58,11 +59,12 @@ class NullEventSink final : public EventSink {
 class VectorEventSink final : public EventSink {
  public:
   void emit(const BatchEvent& e) override;
-  const std::vector<BatchEvent>& events() const { return events_; }
-  void clear() { events_.clear(); }
-  void set_capacity(std::size_t n) { capacity_ = n; }
+  std::vector<BatchEvent> events() const { std::lock_guard<std::mutex> g(mu_); return events_; }
+  void clear() { std::lock_guard<std::mutex> g(mu_); events_.clear(); }
+  void set_capacity(std::size_t n) { std::lock_guard<std::mutex> g(mu_); capacity_ = n; }
 
  private:
+  mutable std::mutex mu_;  // the runtime emits from whichever thread called it
   std::vector<BatchEvent> events_;
   std::size_t capacity_ = 4096;
 };

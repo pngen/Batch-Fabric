@@ -51,7 +51,11 @@ int main(int argc, char** argv) {
     }
     if (fm.type == MessageType::dispatch) {
       WireDispatch wd;
-      if (!decode_dispatch(fm.body, wd)) continue;
+      if (!decode_dispatch(fm.body, wd)) {
+        // Going on would leave the batch waiting for an answer; leaving returns it.
+        std::printf("worker %llu got a malformed dispatch\n", static_cast<unsigned long long>(worker.value));
+        return 1;
+      }
       auto res = exec.execute(wd.exec);
       WireComplete wc;
       wc.completion.worker = worker;

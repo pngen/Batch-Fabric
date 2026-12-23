@@ -25,7 +25,7 @@ struct WireSubmit {
 struct WireSubmitResp {
   RequestId request;
   AttemptId attempt;
-  AdmissionDecision admission;
+  AdmissionDecision admission = AdmissionDecision::rejected;
   std::string reason;
   BatchId batch;  // first sealed batch produced by this submit (may be null)
 };
@@ -56,7 +56,7 @@ struct WireStatusResp {
 
 struct WireCancel {
   RequestId request;
-  CancellationReason reason;
+  CancellationReason reason{};
 };
 
 struct WireShutdown {};

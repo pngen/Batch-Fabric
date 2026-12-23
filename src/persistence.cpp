@@ -43,12 +43,28 @@ void write_descriptor(ByteWriter& w, const ModelDescriptor& d) {
   for (const auto& e : d.extensions) w.string(e);
 }
 
+// A text in the file is bounded by the file. A limit of its own here would
+// refuse what save() was able to write.
+bool read_text(ByteReader& r, std::string& s) { return r.string(s, r.remaining()); }
+
+#ifdef _WIN32
+// Another process may have the file open for a moment (a reader, a scanner).
+bool replace_file(const std::string& from, const std::string& to) {
+  for (int tries = 0;; ++tries) {
+    if (MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+    const DWORD e = GetLastError();
+    if ((e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION && e != ERROR_LOCK_VIOLATION) || tries >= 100) return false;
+    Sleep(20);
+  }
+}
+#endif
+
 bool read_descriptor(ByteReader& r, ModelDescriptor& d) {
   std::uint8_t ver;
   if (!r.u8(ver)) return false;
   if (ver != 1) return false;
-  if (!r.string(d.model.value) || !r.string(d.revision.value) || !r.string(d.adapter.value) ||
-      !r.string(d.tokenizer.value))
+  if (!read_text(r, d.model.value) || !read_text(r, d.revision.value) || !read_text(r, d.adapter.value) ||
+      !read_text(r, d.tokenizer.value))
     return false;
   std::uint8_t phase, dtype, backend, mode, dbackend;
   std::uint32_t cmaj, cmin;
@@ -60,15 +76,15 @@ bool read_descriptor(ByteReader& r, ModelDescriptor& d) {
     return false;
   if (!r.u32(cmaj) || !r.u32(cmin) || !r.u64(mem)) return false;
   std::string shape, sampling;
-  if (!r.string(shape) || !r.string(sampling)) return false;
+  if (!read_text(r, shape) || !read_text(r, sampling)) return false;
   std::uint32_t n_ext;
   if (!r.u32(n_ext)) return false;
-  if (n_ext > 1024) return false;
+  if (n_ext > r.remaining() / 8) return false;
   std::vector<std::string> exts;
   exts.reserve(n_ext);
   for (std::uint32_t i = 0; i < n_ext; ++i) {
     std::string e;
-    if (!r.string(e)) return false;
+    if (!read_text(r, e)) return false;
     exts.push_back(std::move(e));
   }
   d.phase = static_cast<Phase>(phase);
@@ -88,6 +104,9 @@ bool read_descriptor(ByteReader& r, ModelDescriptor& d) {
 }  // namespace
 
 Result<void> PersistenceStore::save(const PersistedRuntime& rt, const std::string& path) const {
+  if (rt.requests.size() > kMaxRecords || rt.attempts.size() > kMaxRecords || rt.batches.size() > kMaxRecords ||
+      rt.fairness_served.size() > kMaxRecords)
+    return Result<void>::err(ErrorCode::persistence_failure, "more records than a state file can hold");
   ByteWriter w;
   w.u32(kMagic);
   w.u32(kFormatVersion);
@@ -175,24 +194,28 @@ Result<void> PersistenceStore::save(const PersistedRuntime& rt, const std::strin
   if (h == INVALID_HANDLE_VALUE)
     return Result<void>::err(ErrorCode::persistence_failure, "cannot open temp state file");
   const std::uint8_t* p = w.data().data();
-  DWORD total = static_cast<DWORD>(w.data().size());
-  DWORD off = 0;
+  const std::size_t total = w.data().size();
+  std::size_t off = 0;
   while (off < total) {
-    DWORD chunk = std::min<DWORD>(total - off, 1u << 30);
+    const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(total - off, std::size_t{1} << 30));
     DWORD written = 0;
     if (!WriteFile(h, p + off, chunk, &written, nullptr) || written != chunk) {
       CloseHandle(h);
+      DeleteFileA(tmp.c_str());
       return Result<void>::err(ErrorCode::persistence_failure, "write failed during save");
     }
     off += chunk;
   }
   if (!FlushFileBuffers(h)) {
     CloseHandle(h);
+    DeleteFileA(tmp.c_str());
     return Result<void>::err(ErrorCode::persistence_failure, "flush failed during save");
   }
   CloseHandle(h);
-  if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+  if (!replace_file(tmp, path)) {
+    DeleteFileA(tmp.c_str());
     return Result<void>::err(ErrorCode::persistence_failure, "atomic replace failed during save");
+  }
 #else
   std::string tmp = path + ".tmp";
   {
@@ -216,8 +239,6 @@ Result<PersistedRuntime> PersistenceStore::load(const std::string& path) const {
     return Result<PersistedRuntime>::err(ErrorCode::persistence_failure, "cannot open state file");
   std::streamsize size = in.tellg();
   if (size < 0) return Result<PersistedRuntime>::err(ErrorCode::corruption, "cannot determine file size");
-  if (static_cast<std::size_t>(size) > kMaxRecords * 8ull + 4096ull)
-    return Result<PersistedRuntime>::err(ErrorCode::corruption, "state file impossibly large");
   std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
   in.seekg(0, std::ios::beg);
   if (!in.read(reinterpret_cast<char*>(bytes.data()), size))
@@ -259,7 +280,7 @@ Result<PersistedRuntime> PersistenceStore::parse(const std::vector<std::uint8_t>
   std::set<AttemptId> att_ids;
   std::set<BatchId> bat_ids;
 
-  rt.requests.reserve(static_cast<std::size_t>(nreqc));
+  rt.requests.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(nreqc, r.remaining() / 128)));
   for (std::uint64_t i = 0; i < nreqc; ++i) {
     PersistedRequest pr;
     if (!r.id(pr.id) || !r.id(pr.tenant) || !r.id(pr.session) || !r.id(pr.sequence))
@@ -273,7 +294,7 @@ Result<PersistedRuntime> PersistenceStore::parse(const std::vector<std::uint8_t>
     std::uint8_t lat, pri, state;
     if (!r.u8(lat) || !r.u8(pri)) return Result<PersistedRuntime>::err(ErrorCode::corruption, "truncated request enums");
     if (!enum_ok(lat, 4) || !enum_ok(pri, 3)) return Result<PersistedRuntime>::err(ErrorCode::corruption, "invalid request enum");
-    if (!r.string(pr.payload)) return Result<PersistedRuntime>::err(ErrorCode::corruption, "bad payload");
+    if (!read_text(r, pr.payload)) return Result<PersistedRuntime>::err(ErrorCode::corruption, "bad payload");
     if (!r.u8(state)) return Result<PersistedRuntime>::err(ErrorCode::corruption, "truncated request state");
     if (!enum_ok(state, 12)) return Result<PersistedRuntime>::err(ErrorCode::corruption, "invalid request state");
     std::int64_t sub;
@@ -281,7 +302,7 @@ Result<PersistedRuntime> PersistenceStore::parse(const std::vector<std::uint8_t>
     if (!r.id(pr.batch) || !r.id(pr.current_attempt)) return Result<PersistedRuntime>::err(ErrorCode::corruption, "truncated request batch");
     std::uint64_t n_att;
     if (!r.u64(n_att)) return Result<PersistedRuntime>::err(ErrorCode::corruption, "truncated attempt count");
-    if (n_att > 1024) return Result<PersistedRuntime>::err(ErrorCode::corruption, "impossible attempt count");
+    if (n_att > r.remaining() / 8) return Result<PersistedRuntime>::err(ErrorCode::corruption, "impossible attempt count");
     for (std::uint64_t k = 0; k < n_att; ++k) {
       AttemptId a;
       if (!r.id(a)) return Result<PersistedRuntime>::err(ErrorCode::corruption, "truncated attempt id");
@@ -301,14 +322,14 @@ Result<PersistedRuntime> PersistenceStore::parse(const std::vector<std::uint8_t>
     rt.requests.push_back(std::move(pr));
   }
 
-  rt.attempts.reserve(static_cast<std::size_t>(nattc));
+  rt.attempts.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(nattc, r.remaining() / 32)));
   for (std::uint64_t i = 0; i < nattc; ++i) {
     PersistedAttempt pa;
     std::uint32_t number;
     std::uint8_t state, outcome;
     if (!r.id(pa.id) || !r.u32(number) || !r.u8(state)) return Result<PersistedRuntime>::err(ErrorCode::corruption, "truncated attempt");
     if (!r.id(pa.batch) || !r.u8(outcome)) return Result<PersistedRuntime>::err(ErrorCode::corruption, "truncated attempt out");
-    if (!r.string(pa.result)) return Result<PersistedRuntime>::err(ErrorCode::corruption, "bad attempt result");
+    if (!read_text(r, pa.result)) return Result<PersistedRuntime>::err(ErrorCode::corruption, "bad attempt result");
     if (!r.i64(pa.started) || !r.i64(pa.completed)) return Result<PersistedRuntime>::err(ErrorCode::corruption, "truncated attempt times");
     if (!enum_ok(state, 12) || !enum_ok(outcome, 6)) return Result<PersistedRuntime>::err(ErrorCode::corruption, "invalid attempt enum");
     pa.number = number;
@@ -319,7 +340,7 @@ Result<PersistedRuntime> PersistenceStore::parse(const std::vector<std::uint8_t>
     rt.attempts.push_back(std::move(pa));
   }
 
-  rt.batches.reserve(static_cast<std::size_t>(nbatc));
+  rt.batches.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(nbatc, r.remaining() / 128)));
   for (std::uint64_t i = 0; i < nbatc; ++i) {
     PersistedBatch pb;
     std::uint8_t state;
@@ -382,19 +403,41 @@ Result<PersistedRuntime> PersistenceStore::parse(const std::vector<std::uint8_t>
   for (std::uint64_t i = 0; i < nfair; ++i) {
     std::string k;
     std::uint64_t v;
-    if (!r.string(k) || !r.u64(v)) return Result<PersistedRuntime>::err(ErrorCode::corruption, "truncated fairness record");
+    if (!read_text(r, k) || !r.u64(v)) return Result<PersistedRuntime>::err(ErrorCode::corruption, "truncated fairness record");
     rt.fairness_served[k] = v;
   }
 
-  std::map<RequestId, BatchId> active_member;
+  // A new id is taken from the counters, so none in use may lie beyond them.
+  for (const auto& p : rt.requests) {
+    if (p.id.value >= nr) return Result<PersistedRuntime>::err(ErrorCode::corruption, "request id beyond its counter");
+    if (att_ids.count(p.current_attempt) == 0) return Result<PersistedRuntime>::err(ErrorCode::corruption, "request without its attempt");
+  }
+  for (const auto& p : rt.attempts) {
+    if (p.id.value >= na) return Result<PersistedRuntime>::err(ErrorCode::corruption, "attempt id beyond its counter");
+  }
+  std::map<RequestId, BatchId> owner;
+  for (const auto& p : rt.requests) owner[p.id] = p.batch;
+  std::set<RequestId> placed;
   for (const auto& b : rt.batches) {
-    if (is_batch_terminal(b.state)) continue;
-    for (auto m : b.members) {
-      auto it = active_member.find(m);
-      if (it != active_member.end() && it->second != b.id)
-        return Result<PersistedRuntime>::err(ErrorCode::corruption, "request in two active batches");
-      active_member[m] = b.id;
+    if (b.id.value >= nb) return Result<PersistedRuntime>::err(ErrorCode::corruption, "batch id beyond its counter");
+    for (const auto* line : {&b.parents, &b.children}) {
+      for (const auto& other : *line) {
+        if (other.is_null() || other == b.id || other.value >= nb) return Result<PersistedRuntime>::err(ErrorCode::corruption, "invalid lineage");
+      }
     }
+    if (is_batch_terminal(b.state)) continue;
+    // A batch still lists a member that was retried out of it. The member
+    // itself says which batch it is in now.
+    for (auto m : b.members) {
+      if (owner[m] != b.id) continue;
+      if (!placed.insert(m).second) return Result<PersistedRuntime>::err(ErrorCode::corruption, "request twice in a batch");
+    }
+  }
+  for (const auto& p : rt.requests) {
+    const bool in_batch = p.state == RequestState::reserved || p.state == RequestState::batched ||
+                          p.state == RequestState::sealed || p.state == RequestState::dispatched ||
+                          p.state == RequestState::running;
+    if (in_batch && placed.count(p.id) == 0) return Result<PersistedRuntime>::err(ErrorCode::corruption, "request in a batch that does not hold it");
   }
 
   if (r.remaining() != 32) return Result<PersistedRuntime>::err(ErrorCode::corruption, "trailing garbage");

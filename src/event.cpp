@@ -48,6 +48,7 @@ std::string format_event(const BatchEvent& e) {
 }
 
 void VectorEventSink::emit(const BatchEvent& e) {
+  std::lock_guard<std::mutex> g(mu_);
   events_.push_back(e);
   if (events_.size() > capacity_) events_.erase(events_.begin(), events_.begin() + (events_.size() - capacity_));
 }

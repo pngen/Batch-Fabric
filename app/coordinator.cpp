@@ -1,12 +1,20 @@
 #include "batch_fabric/batch_fabric.hpp"
 #include "batch_fabric/protocol.hpp"
 #include "batch_fabric/transport.hpp"
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <list>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <system_error>
 #include <thread>
+#include <utility>
+#include <vector>
 
 using namespace batch_fabric;
 
@@ -23,7 +31,21 @@ BatchPolicy coord_policy() {
   return p;
 }
 
-void send_ack(Channel& ch, bool ok, ErrorCode code, const std::string& msg) {
+// One connection. Frames for a worker come from the dispatcher and from the
+// thread that answers the worker, and must not mix.
+struct Conn {
+  std::unique_ptr<Channel> ch;
+  std::mutex send_mu;
+  std::thread thread;
+  std::atomic<bool> done{false};
+  bool recv(FrameMessage& m, Error& e) { return ch->recv(m, e); }
+  bool send(const FrameMessage& m, Error& e) {
+    std::lock_guard<std::mutex> g(send_mu);
+    return ch->send(m, e);
+  }
+};
+
+void send_ack(Conn& ch, bool ok, ErrorCode code, const std::string& msg) {
   WireAck a;
   a.ok = ok;
   a.code = code;
@@ -51,30 +73,131 @@ int main(int argc, char** argv) {
   std::printf("coordinator listening on %u\n", static_cast<unsigned>(server.port()));
   std::fflush(stdout);
 
-  struct WorkerSlot { Channel* ch = nullptr; WorkerBootId boot; };
+  struct WorkerSlot { std::shared_ptr<Conn> ch; WorkerBootId boot; };
   std::map<WorkerId, WorkerSlot> workers;
   std::mutex mu;
   std::atomic<bool> running{true};
+  std::mutex tick_mu;  // a submit and the tick that follows it are one step
+  std::mutex wake_mu;
+  std::condition_variable wake_cv;
+  bool work = false;
+  const auto wake = [&] {
+    { std::lock_guard<std::mutex> g(wake_mu); work = true; }
+    wake_cv.notify_one();
+  };
 
-  while (running) {
-    Error ae;
-    Channel* ch = server.accept(ae);
-    if (!ch) break;
-    std::thread([&, ch] {
-      FrameMessage first;
-      Error re;
-      if (!ch->recv(first, re)) { delete ch; return; }
-      if (first.type == MessageType::register_worker) {
-        WireRegister reg;
-        if (!decode_register(first.body, reg)) { delete ch; return; }
+  // A worker whose connection ended gives back what it was running. When the
+  // same worker already registered again, its new connection is left alone.
+  const auto drop_worker = [&](const WorkerId& w, const WorkerBootId& boot, const std::shared_ptr<Conn>& ch) {
+    std::lock_guard<std::mutex> g(mu);
+    auto it = workers.find(w);
+    if (it == workers.end() || it->second.ch != ch) return;
+    workers.erase(it);
+    (void)fabric.worker_down(w, boot);
+  };
+
+  // Hands the sealed batches to the connected workers, each to the least busy
+  // one that can take it. A batch no worker can take now stays sealed and is
+  // offered again.
+  const auto dispatch_sealed = [&] {
+    for (const auto& bid : fabric.sealed()) {
+      std::vector<std::pair<std::uint32_t, WorkerId>> order;
+      for (const auto& w : fabric.worker_list()) {
+        if (w.live && !w.worker.is_null()) order.emplace_back(w.active_batch_count, w.worker);
+      }
+      std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
+        return a.first != b.first ? a.first < b.first : a.second.value < b.second.value;
+      });
+      for (const auto& candidate : order) {
+        WorkerSlot slot;
         {
           std::lock_guard<std::mutex> g(mu);
+          auto it = workers.find(candidate.second);
+          if (it == workers.end()) continue;
+          slot = it->second;
+        }
+        auto pd = fabric.prepare_dispatch(bid, candidate.second, slot.boot);
+        if (!pd.ok()) {
+          if (pd.error().code() == ErrorCode::batch_too_large || pd.error().code() == ErrorCode::stale_worker) continue;
+          break;  // nothing of it is left to run
+        }
+        WireDispatch wd;
+        wd.exec = pd.move_value();
+        FrameMessage df;
+        df.type = MessageType::dispatch;
+        df.body = encode_dispatch(wd);
+        Error se;
+        if (!slot.ch->send(df, se)) {
+          drop_worker(candidate.second, slot.boot, slot.ch);
+          slot.ch->ch->interrupt();
+        }
+        break;
+      }
+    }
+  };
+
+  // Batches also become ready without a submit: a wait ends, a worker arrives,
+  // a failed member is due again.
+  std::thread dispatcher([&] {
+    while (running) {
+      {
+        std::lock_guard<std::mutex> g(tick_mu);
+        fabric.tick();
+      }
+      dispatch_sealed();
+      std::unique_lock<std::mutex> lk(wake_mu);
+      wake_cv.wait_for(lk, std::chrono::milliseconds(10), [&] { return work || !running; });
+      work = false;
+    }
+  });
+
+  // Ends the accept loop, which is waiting for a connection.
+  const auto stop = [&] {
+    running = false;
+    wake();
+    Channel last;
+    Error e;
+    (void)last.connect("127.0.0.1", server.port(), e);
+  };
+
+  std::list<std::shared_ptr<Conn>> conns;
+  while (running) {
+    for (auto it = conns.begin(); it != conns.end();) {
+      if ((*it)->done) { (*it)->thread.join(); it = conns.erase(it); } else { ++it; }
+    }
+    Error ae;
+    Channel* accepted = server.accept(ae);
+    if (!accepted) {
+      // One peer that left before it was accepted is no reason to stop.
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      continue;
+    }
+    auto conn = std::make_shared<Conn>();
+    conn->ch.reset(accepted);
+    conn->ch->set_send_timeout(5000);
+    const auto serve = [&](const std::shared_ptr<Conn>& ch) {
+      FrameMessage first;
+      Error re;
+      if (!ch->recv(first, re)) return;
+      if (first.type == MessageType::register_worker) {
+        WireRegister reg;
+        // Worker 0 is the coordinator's own process.
+        if (!decode_register(first.body, reg) || reg.worker.is_null()) return;
+        {
+          std::lock_guard<std::mutex> g(mu);
+          auto earlier = workers.find(reg.worker);
+          if (earlier != workers.end()) {
+            // What the earlier connection was handed will not be answered here.
+            (void)fabric.worker_down(reg.worker, earlier->second.boot);
+            earlier->second.ch->ch->interrupt();
+          }
           WorkerSlot s;
           s.ch = ch;
           s.boot = reg.boot;
           workers[reg.worker] = s;
+          fabric.register_worker(reg.worker, reg.boot, reg.cap);
         }
-        fabric.register_worker(reg.worker, reg.boot, reg.cap);
+        wake();
         std::printf("coord: worker %llu boot %llu registered\n",
                     static_cast<unsigned long long>(reg.worker.value),
                     static_cast<unsigned long long>(reg.boot.value));
@@ -83,8 +206,6 @@ int main(int argc, char** argv) {
           FrameMessage m;
           Error r2;
           if (!ch->recv(m, r2)) {
-            std::lock_guard<std::mutex> g(mu);
-            workers.erase(reg.worker);
             std::printf("coord: worker %llu disconnected\n",
                         static_cast<unsigned long long>(reg.worker.value));
             std::fflush(stdout);
@@ -94,14 +215,14 @@ int main(int argc, char** argv) {
             WireComplete wc;
             if (!decode_complete(m.body, wc)) { send_ack(*ch, false, ErrorCode::transport_failure, "bad complete"); continue; }
             auto rr = fabric.complete(wc.completion);
+            wake();
             send_ack(*ch, rr.ok(), rr.error().code(), rr.ok() ? std::string("ok") : rr.error().message());
           } else if (m.type == MessageType::shutdown) {
-            running = false;
-            delete ch;
-            return;
+            stop();
           }
         }
-        delete ch;
+        drop_worker(reg.worker, reg.boot, ch);
+        wake();
       } else {
         // Driver connection. The very first message was already read as "first";
         // process it, then read subsequent messages at the end of each iteration.
@@ -111,35 +232,16 @@ int main(int argc, char** argv) {
             WireSubmit ws;
             if (!decode_submit(m.body, ws)) { send_ack(*ch, false, ErrorCode::transport_failure, "bad submit"); }
             else {
-              auto sr = fabric.submit(ws.meta);
+              Result<SubmitOutcome> sr;
+              FormationReport rep;
+              {
+                std::lock_guard<std::mutex> g(tick_mu);
+                sr = fabric.submit(ws.meta);
+                if (sr.ok()) rep = fabric.tick();
+              }
+              wake();
               if (!sr.ok()) { send_ack(*ch, false, sr.error().code(), sr.error().message()); }
               else {
-                auto rep = fabric.tick();
-                for (auto bid : rep.sealed_batches) {
-                  WorkerId w; w.value = 0;
-                  {
-                    std::lock_guard<std::mutex> g(mu);
-                    if (!workers.empty()) w = workers.begin()->first;
-                  }
-                  if (w.value == 0) break;
-                  WorkerBootId boot;
-                  Channel* wch = nullptr;
-                  {
-                    std::lock_guard<std::mutex> g(mu);
-                    auto it = workers.find(w);
-                    if (it != workers.end()) { wch = it->second.ch; boot = it->second.boot; }
-                  }
-                  auto pd = fabric.prepare_dispatch(bid, w, boot);
-                  if (pd.ok()) {
-                    WireDispatch wd;
-                    wd.exec = pd.move_value();
-                    FrameMessage df;
-                    df.type = MessageType::dispatch;
-                    df.body = encode_dispatch(wd);
-                    Error se;
-                    if (wch) wch->send(df, se);
-                  }
-                }
                 WireSubmitResp resp;
                 resp.request = sr.value().request;
                 resp.attempt = sr.value().attempt;
@@ -163,13 +265,15 @@ int main(int argc, char** argv) {
             ch->send(rfm, se);
           } else if (m.type == MessageType::roll_epoch) {
             WireRollEpoch wr;
-            if (decode_roll_epoch(m.body, wr)) fabric.roll_epoch();
-            send_ack(*ch, true, ErrorCode::ok, "epoch rolled");
+            const bool ok = decode_roll_epoch(m.body, wr);
+            if (ok) { fabric.roll_epoch(); wake(); }
+            send_ack(*ch, ok, ok ? ErrorCode::ok : ErrorCode::transport_failure, ok ? "epoch rolled" : "bad roll_epoch");
           } else if (m.type == MessageType::complete) {
             WireComplete wc;
             if (!decode_complete(m.body, wc)) { send_ack(*ch, false, ErrorCode::transport_failure, "bad complete"); }
             else {
               auto rr = fabric.complete(wc.completion);
+              wake();
               send_ack(*ch, rr.ok(), rr.error().code(), rr.ok() ? std::string("ok") : rr.error().message());
             }
           } else if (m.type == MessageType::cancel) {
@@ -181,19 +285,35 @@ int main(int argc, char** argv) {
             }
           } else if (m.type == MessageType::shutdown) {
             send_ack(*ch, true, ErrorCode::ok, "shutdown");
-            running = false;
-            delete ch;
+            stop();
             return;
+          } else {
+            send_ack(*ch, false, ErrorCode::unsupported, "unknown message");
           }
           Error r2;
-          if (!ch->recv(m, r2)) { delete ch; return; }
+          if (!ch->recv(m, r2)) return;
         }
-        delete ch;
       }
-    }).detach();
+    };
+    try {
+      conn->thread = std::thread([serve, conn] {
+        try {
+          serve(conn);
+        } catch (const std::exception& e) {
+          std::printf("coord: connection ended: %s\n", e.what());
+        }
+        conn->ch->interrupt();  // the peer sees the end now, not when the thread is joined
+        conn->done = true;
+      });
+    } catch (const std::system_error&) {
+      continue;  // no thread to serve it: the connection closes
+    }
+    conns.push_back(conn);
   }
 
-  for (auto& kv : workers) delete kv.second.ch;
-  workers.clear();
+  wake();
+  dispatcher.join();
+  for (auto& c : conns) c->ch->interrupt();
+  for (auto& c : conns) c->thread.join();
   return 0;
 }

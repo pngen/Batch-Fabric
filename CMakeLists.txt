@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(BatchFabric VERSION 1.0.0 LANGUAGES CXX CUDA
+project(BatchFabric VERSION 1.0.0 LANGUAGES CXX
         DESCRIPTION "Open-source, vendor-neutral runtime for dynamic inference batching")
 
 set(CMAKE_CXX_STANDARD 20)
@@ -19,7 +19,12 @@ option(BATCH_FABRIC_BUILD_CUDA "Build the CUDA-backed executor" ON)
 option(BATCH_FABRIC_BUILD_CLI "Build the batchfabric CLI" ON)
 option(BATCH_FABRIC_BUILD_MULTIPROCESS "Build the multiprocess validation harness" ON)
 
+# Only the CUDA executor needs the CUDA compiler.
 if(BATCH_FABRIC_BUILD_CUDA)
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES ${BF_CUDA_ARCHITECTURES})
+  endif()
+  enable_language(CUDA)
   message(STATUS "Batch Fabric: CUDA executor enabled (architectures=${BF_CUDA_ARCHITECTURES})")
 endif()
 
@@ -35,6 +40,9 @@ add_library(BatchFabric STATIC ${BATCH_FABRIC_CORE_SOURCES})
 target_include_directories(BatchFabric PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
+
+# The public headers are C++20, also for a consumer of the installed package.
+target_compile_features(BatchFabric PUBLIC cxx_std_20)
 
 target_compile_definitions(BatchFabric PUBLIC BATCH_FABRIC_VERSION="${PROJECT_VERSION}")
 
@@ -64,10 +72,9 @@ endif()
 # Threads / sockets.
 if(WIN32)
   target_link_libraries(BatchFabric PUBLIC ws2_32)
-else()
-  find_package(Threads REQUIRED)
-  target_link_libraries(BatchFabric PUBLIC Threads::Threads)
 endif()
+find_package(Threads REQUIRED)
+target_link_libraries(BatchFabric PUBLIC Threads::Threads)
 
 # CLI
 # Distributed control-plane binaries.

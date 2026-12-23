@@ -12,6 +12,8 @@ bool ExecutorCapability::supports(const ModelDescriptor& desc, std::uint32_t bat
   // either unknown or matches the executor backend.
   if (desc.backend != Backend::unknown && backend != Backend::unknown && desc.backend != backend)
     return false;
+  // A batch asks for a device it can run on; a lesser one does not support it.
+  if (!device.satisfies(desc.device)) return false;
   if (max_batch_size != 0 && batch_size > max_batch_size) return false;
   if (max_tokens != 0 && aggregate_tokens > max_tokens) return false;
   if (max_work != 0 && aggregate_work > max_work) return false;

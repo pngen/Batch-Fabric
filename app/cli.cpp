@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -65,22 +66,52 @@ BatchFabricConfig make_config() {
   return cfg;
 }
 
-void load_or_init(BatchFabric& fabric, const std::string& state) {
-  if (!state.empty()) {
-    auto r = fabric.recover_from(state);
-    if (!r.ok()) std::fprintf(stderr, "note: no prior state at %s (%s)\n", state.c_str(),
-                              r.error().message().c_str());
+int g_exit = 0;
+
+// The result line of a command; a failure is also the exit code.
+template <typename T>
+void failed(const char* what, const Result<T>& r) {
+  std::printf("%s: %s\n", what, r.error().to_string().c_str());
+  g_exit = 1;
+}
+
+std::uint64_t number(const std::vector<std::string>& args, const std::string& name) {
+  const std::string text = arg_value(args, name);
+  if (text.empty()) return 0;
+  char* end = nullptr;
+  const std::uint64_t v = std::strtoull(text.c_str(), &end, 10);
+  if (text[0] < '0' || text[0] > '9' || *end != '\0') {
+    std::fprintf(stderr, "%s needs a number, not '%s'\n", name.c_str(), text.c_str());
+    std::exit(2);
   }
+  return v;
+}
+
+// A state that exists and cannot be read ends the command: carrying on would
+// replace it with an empty one.
+void load_or_init(BatchFabric& fabric, const std::string& state) {
+  if (state.empty()) return;
+  std::error_code ec;
+  if (!std::filesystem::exists(state, ec) && !ec) {
+    std::fprintf(stderr, "note: no prior state at %s\n", state.c_str());
+    return;
+  }
+  auto r = fabric.recover_from(state);
+  if (r.ok()) return;
+  std::fprintf(stderr, "cannot read the state at %s: %s\n", state.c_str(), r.error().message().c_str());
+  std::exit(1);
 }
 
 void persist(BatchFabric& fabric, const std::string& state) {
   if (!state.empty()) {
     auto r = fabric.persist_to(state);
-    if (!r.ok()) std::fprintf(stderr, "persist failed: %s\n", r.error().to_string().c_str());
+    if (!r.ok()) { std::fprintf(stderr, "persist failed: %s\n", r.error().to_string().c_str()); g_exit = 1; }
   }
 }
 
 #ifdef _WIN32
+const char* const k_coordinator = "\\bf_coordinator.exe";
+const char* const k_worker = "\\bf_worker.exe";
 std::string exe_dir() {
   char buf[MAX_PATH];
   GetModuleFileNameA(nullptr, buf, sizeof(buf));
@@ -90,28 +121,34 @@ std::string exe_dir() {
   return p;
 }
 
-void spawn(const std::string& exe, const std::string& args) {
+bool spawn(const std::string& exe, const std::string& args) {
   std::string cmd = "\"" + exe + "\" " + args;
   STARTUPINFOA si{};
   si.cb = sizeof(si);
   PROCESS_INFORMATION pi{};
   char* cmdline = new char[cmd.size() + 1];
   std::memcpy(cmdline, cmd.c_str(), cmd.size() + 1);
-  CreateProcessA(nullptr, cmdline, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
+  const BOOL ok = CreateProcessA(nullptr, cmdline, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
   delete[] cmdline;
+  if (!ok) return false;
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return true;
 }
 #else
+const char* const k_coordinator = "/bf_coordinator";
+const char* const k_worker = "/bf_worker";
 std::string exe_dir() { return "."; }
-void spawn(const std::string& exe, const std::string& args) {
-  std::string cmd = """ + exe + "" " + args;
-  std::system(cmd.c_str());
+bool spawn(const std::string& exe, const std::string& args) {
+  const std::string cmd = "\"" + exe + "\" " + args + " &";
+  return std::system(cmd.c_str()) == 0;
 }
 #endif
 
 void run_serve(std::vector<std::string>& args) {
   std::string port = args.size() > 1 ? args[1] : "3090";
-  std::string exe = exe_dir() + "\\bf_coordinator.exe";
-  spawn(exe, port);
+  std::string exe = exe_dir() + k_coordinator;
+  if (!spawn(exe, port)) { std::printf("serve: cannot start %s\n", exe.c_str()); g_exit = 1; return; }
   std::printf("serve: launched coordinator on port %s (runs in background).\n", port.c_str());
 }
 
@@ -119,8 +156,8 @@ void run_worker(std::vector<std::string>& args) {
   std::string port = args.size() > 1 ? args[1] : "3090";
   std::string id = args.size() > 2 ? args[2] : "1";
   std::string boot = args.size() > 3 ? args[3] : "1";
-  std::string exe = exe_dir() + "\\bf_worker.exe";
-  spawn(exe, port + " " + id + " " + boot);
+  std::string exe = exe_dir() + k_worker;
+  if (!spawn(exe, port + " " + id + " " + boot)) { std::printf("worker: cannot start %s\n", exe.c_str()); g_exit = 1; return; }
   std::printf("worker %s boot %s launched against %s\n", id.c_str(), boot.c_str(), port.c_str());
 }
 
@@ -128,7 +165,7 @@ void run_submit(std::vector<std::string>& args, const std::string& state) {
   BatchFabric fabric(make_config());
   load_or_init(fabric, state);
   RequestMetadata m;
-  m.tenant = TenantId(std::strtoull(arg_value(args, "--tenant").c_str(), nullptr, 10));
+  m.tenant = TenantId(number(args, "--tenant"));
   m.descriptor.model = ModelIdentity(arg_value(args, "--model").empty() ? "m" : arg_value(args, "--model"));
   m.descriptor.revision = ModelRevision(arg_value(args, "--rev").empty() ? "r" : arg_value(args, "--rev"));
   m.descriptor.adapter = AdapterIdentity("base");
@@ -138,9 +175,9 @@ void run_submit(std::vector<std::string>& args, const std::string& state) {
   m.descriptor.backend = Backend::cpu;
   m.descriptor.shape = ShapeKey("s1");
   m.descriptor.sampling_semantics = "default";
-  m.tokens.input = std::strtoull(arg_value(args, "--in").c_str(), nullptr, 10);
+  m.tokens.input = number(args, "--in");
   m.tokens.output = 5;
-  m.work.value = std::strtoull(arg_value(args, "--work").c_str(), nullptr, 10);
+  m.work.value = number(args, "--work");
   if (m.work.value == 0) m.work.value = 100;
   m.payload = arg_value(args, "--payload");
   auto r = fabric.submit(m);
@@ -153,9 +190,10 @@ void run_submit(std::vector<std::string>& args, const std::string& state) {
     for (auto b : rep.sealed_batches) {
       auto dr = fabric.dispatch_and_run(b, exec);
       if (dr.ok()) std::printf("dispatched+completed batch=%s\n", dr.value().string().c_str());
+      else failed("dispatch failed", dr);
     }
   } else {
-    std::printf("submit failed: %s\n", r.error().to_string().c_str());
+    failed("submit failed", r);
   }
   persist(fabric, state);
 }
@@ -163,9 +201,8 @@ void run_submit(std::vector<std::string>& args, const std::string& state) {
 void run_cancel(std::vector<std::string>& args, const std::string& state) {
   BatchFabric fabric(make_config());
   load_or_init(fabric, state);
-  std::string id = arg_value(args, "--request");
-  auto r = fabric.cancel(RequestId(std::strtoull(id.c_str(), nullptr, 10)), CancellationReason::client_request);
-  std::printf("cancel: %s\n", r.ok() ? "ok" : r.error().to_string().c_str());
+  auto r = fabric.cancel(RequestId(number(args, "--request")), CancellationReason::client_request);
+  if (r.ok()) std::printf("cancel: ok\n"); else failed("cancel", r);
   persist(fabric, state);
 }
 
@@ -173,18 +210,18 @@ void run_seal_split_merge(std::vector<std::string>& args, const std::string& sta
   BatchFabric fabric(make_config());
   load_or_init(fabric, state);
   if (cmd == "seal") {
-    auto id = BatchId(std::strtoull(arg_value(args, "--batch").c_str(), nullptr, 10));
+    auto id = BatchId(number(args, "--batch"));
     auto r = fabric.seal(id, SealReason::policy_derived);
-    std::printf("seal: %s\n", r.ok() ? "ok" : r.error().to_string().c_str());
+    if (r.ok()) std::printf("seal: ok\n"); else failed("seal", r);
   } else if (cmd == "split") {
-    auto id = BatchId(std::strtoull(arg_value(args, "--batch").c_str(), nullptr, 10));
+    auto id = BatchId(number(args, "--batch"));
     auto r = fabric.split(id, SplitReason::policy);
-    std::printf("split: %s\n", r.ok() ? ("child " + r.value().string()).c_str() : r.error().to_string().c_str());
+    if (r.ok()) std::printf("split: child %s\n", r.value().string().c_str()); else failed("split", r);
   } else if (cmd == "merge") {
-    auto a = BatchId(std::strtoull(arg_value(args, "--batch-a").c_str(), nullptr, 10));
-    auto b = BatchId(std::strtoull(arg_value(args, "--batch-b").c_str(), nullptr, 10));
+    auto a = BatchId(number(args, "--batch-a"));
+    auto b = BatchId(number(args, "--batch-b"));
     auto r = fabric.merge(a, b, MergeReason::policy);
-    std::printf("merge: %s\n", r.ok() ? ("merged " + r.value().string()).c_str() : r.error().to_string().c_str());
+    if (r.ok()) std::printf("merge: merged %s\n", r.value().string().c_str()); else failed("merge", r);
   }
   persist(fabric, state);
 }
@@ -244,7 +281,7 @@ void run_snapshot(std::vector<std::string>&, const std::string& state) {
 void run_explain(std::vector<std::string>& args, const std::string& state) {
   BatchFabric fabric(make_config());
   load_or_init(fabric, state);
-  RequestId id(std::strtoull(arg_value(args, "--request").c_str(), nullptr, 10));
+  RequestId id(number(args, "--request"));
   auto ex = fabric.explain(id);
   std::printf("%s\n", ex.summary.c_str());
   for (auto& e : ex.entries) std::printf("  [%s] %s\n", e.category.c_str(), e.detail.c_str());
@@ -255,7 +292,7 @@ void run_recover(std::vector<std::string>& args, const std::string& state) {
   std::string path = state;
   if (path.empty() && args.size() > 1) path = args[1];
   auto r = fabric.recover_from(path);
-  std::printf("recover: %s\n", r.ok() ? "ok" : r.error().to_string().c_str());
+  if (r.ok()) std::printf("recover: ok\n"); else failed("recover", r);
   if (r.ok()) {
     auto s = fabric.snapshot();
     std::printf("  recovered requests=%zu batches=%zu\n", s.requests.size(), s.batches.size());
@@ -301,20 +338,20 @@ int main(int argc, char** argv) {
   if (cmd == "--help" || cmd == "help" || cmd == "-h") { std::printf("%s", kHelp); return 0; }
   if (cmd == "--version") { std::printf("Batch Fabric 1.0.0\n"); return 0; }
   std::string state = arg_value(args, "--state");
-  if (cmd == "serve") { run_serve(args); return 0; }
-  if (cmd == "worker") { run_worker(args); return 0; }
-  if (cmd == "submit") { run_submit(args, state); return 0; }
-  if (cmd == "cancel") { run_cancel(args, state); return 0; }
-  if (cmd == "seal" || cmd == "split" || cmd == "merge") { run_seal_split_merge(args, state, cmd); return 0; }
-  if (cmd == "status") { run_status(args, state); return 0; }
-  if (cmd == "waiting") { run_waiting(args, state); return 0; }
-  if (cmd == "batches") { run_batches(args, state); return 0; }
-  if (cmd == "workers") { run_workers(args, state); return 0; }
-  if (cmd == "stats") { run_status(args, state); return 0; }
-  if (cmd == "snapshot") { run_snapshot(args, state); return 0; }
-  if (cmd == "explain") { run_explain(args, state); return 0; }
-  if (cmd == "recover") { run_recover(args, state); return 0; }
-  if (cmd == "bench") { run_bench(args); return 0; }
-  std::printf("%s", kHelp);
-  return 0;
+  if (cmd == "serve") { run_serve(args); return g_exit; }
+  if (cmd == "worker") { run_worker(args); return g_exit; }
+  if (cmd == "submit") { run_submit(args, state); return g_exit; }
+  if (cmd == "cancel") { run_cancel(args, state); return g_exit; }
+  if (cmd == "seal" || cmd == "split" || cmd == "merge") { run_seal_split_merge(args, state, cmd); return g_exit; }
+  if (cmd == "status") { run_status(args, state); return g_exit; }
+  if (cmd == "waiting") { run_waiting(args, state); return g_exit; }
+  if (cmd == "batches") { run_batches(args, state); return g_exit; }
+  if (cmd == "workers") { run_workers(args, state); return g_exit; }
+  if (cmd == "stats") { run_status(args, state); return g_exit; }
+  if (cmd == "snapshot") { run_snapshot(args, state); return g_exit; }
+  if (cmd == "explain") { run_explain(args, state); return g_exit; }
+  if (cmd == "recover") { run_recover(args, state); return g_exit; }
+  if (cmd == "bench") { run_bench(args); return g_exit; }
+  std::printf("unknown command: %s\n\n%s", cmd.c_str(), kHelp);
+  return 2;
 }

@@ -11,18 +11,18 @@ struct BatchSnapshotEntry {
   BatchId batch;
   Generation generation;
   BatchEpoch epoch;
-  BatchState state;
+  BatchState state{};
   CompatibilityKey key;
   std::size_t member_count = 0;
   WorkerId worker;
   WorkerBootId boot;
-  SealReason seal_reason;
+  SealReason seal_reason{};
 };
 
 struct RequestSnapshotEntry {
   RequestId request;
   TenantId tenant;
-  RequestState state;
+  RequestState state{};
   BatchId batch;
   AttemptId attempt;
   std::uint32_t attempt_number = 0;

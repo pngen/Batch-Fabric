@@ -1,6 +1,7 @@
 #include "batch_fabric/scheduler.hpp"
 #include "batch_fabric/persistence.hpp"
 #include <algorithm>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <random>
@@ -54,7 +55,7 @@ class BatchFabric::Impl {
     ExecutorCapability cap;
     WorkerBootId boot;
     bool live = false;
-    std::vector<BatchId> running;
+    std::uint64_t completed = 0;
   };
 
   struct BatchRec {
@@ -95,7 +96,7 @@ class BatchFabric::Impl {
     ExecutorCapability local;
     local.worker = WorkerId(0);
     local.backend = Backend::cpu;
-    workers_[WorkerId(0)] = WorkerRec{local, WorkerBootId(0), true, {}};
+    workers_[WorkerId(0)] = WorkerRec{local, WorkerBootId(0), true, 0};
   }
 
   BatchFabricConfig cfg_;
@@ -120,6 +121,9 @@ class BatchFabric::Impl {
   std::vector<BatchId> sealed_order_;
   BatchStats stats_;
   bool recovered_ = false;
+  std::map<BatchId, IExecutor*> local_runs_;  // executing in this process right now
+  FormationReport* report_ = nullptr;         // the tick in progress, told of splits and merges
+  std::size_t sweep_at_ = 0;                  // number of requests at which finished ones are retired
   mutable std::mutex mu_;
 
   BatchId nb() { return BatchId(next_batch_++); }
@@ -237,6 +241,37 @@ class BatchFabric::Impl {
            s == BatchState::partially_completed;
   }
 
+  std::uint32_t active_batches(const WorkerId& worker, const WorkerBootId& boot) const {
+    std::uint32_t n = 0;
+    for (const auto& kv : batches_) {
+      if (is_in_flight(kv.second.state) && kv.second.worker == worker && kv.second.boot == boot) ++n;
+    }
+    return n;
+  }
+
+  // Finished requests and batches stay available for inspection, about the
+  // newest max_finished_records of each. A coordinator that never forgot one
+  // would grow until it ran out of memory.
+  void retire_finished() {
+    const std::size_t keep = cfg_.max_finished_records;
+    if (keep == 0 || requests_.size() < std::max(sweep_at_, keep)) return;
+    std::size_t requests = 0, batches = 0;
+    for (const auto& kv : requests_) requests += is_request_terminal(kv.second.state) ? 1 : 0;
+    for (const auto& kv : batches_) batches += is_batch_terminal(kv.second.state) ? 1 : 0;
+    for (auto it = requests_.begin(); requests > keep && it != requests_.end();) {
+      if (!is_request_terminal(it->second.state)) { ++it; continue; }
+      for (const auto& a : it->second.attempts) attempts_.erase(a);
+      it = requests_.erase(it);
+      --requests;
+    }
+    for (auto it = batches_.begin(); batches > keep && it != batches_.end();) {
+      if (!is_batch_terminal(it->second.state)) { ++it; continue; }
+      it = batches_.erase(it);
+      --batches;
+    }
+    sweep_at_ = requests_.size() + keep / 4 + 1;
+  }
+
   void do_roll_epoch(TimePoint now, std::vector<BatchEvent>& ev) {
     epoch_ = BatchEpoch(epoch_.value + 1);
     for (auto& kv : batches_) {
@@ -247,22 +282,38 @@ class BatchFabric::Impl {
 
   void do_register_worker(const WorkerId& worker, const WorkerBootId& boot,
                           const ExecutorCapability& cap, TimePoint now, std::vector<BatchEvent>& ev) {
-    auto existing = workers_.find(worker);
-    if (existing != workers_.end() && existing->second.boot != boot) {
-      // The worker restarted: what its previous boot was running is gone.
-      const WorkerBootId old_boot = existing->second.boot;
-      for (auto& kv : batches_) {
-        BatchRec& b = kv.second;
-        if (is_in_flight(b.state) && b.worker == worker && b.boot == old_boot)
-          revoke_batch(b, now, ev, "worker restarted");
-      }
-      existing->second.running.clear();
+    // What any other boot of this worker was running is gone. That is read from
+    // the batches: after a recovery the earlier boot is known only from them.
+    for (auto& kv : batches_) {
+      BatchRec& b = kv.second;
+      if (is_in_flight(b.state) && b.worker == worker && b.boot != boot)
+        revoke_batch(b, now, ev, "worker restarted");
     }
     auto& w = workers_[worker];
     w.cap = cap;
     w.boot = boot;
     w.live = true;
     emit(ev, EventType::worker_up, RequestId(), BatchId(), AttemptId(), TenantId(), "worker up");
+  }
+
+  // The worker is gone: it is offered nothing more, and what it was running
+  // goes back for another attempt.
+  bool do_worker_down(const WorkerId& worker, const WorkerBootId& boot, TimePoint now,
+                      std::vector<BatchEvent>& ev) {
+    bool known = false;
+    auto w = workers_.find(worker);
+    if (w != workers_.end() && w->second.boot == boot) {
+      known = w->second.live;
+      w->second.live = false;
+    }
+    for (auto& kv : batches_) {
+      BatchRec& b = kv.second;
+      if (!is_in_flight(b.state) || b.worker != worker || b.boot != boot) continue;
+      revoke_batch(b, now, ev, "worker down");
+      known = true;
+    }
+    if (known) emit(ev, EventType::worker_down, RequestId(), BatchId(), AttemptId(), TenantId(), "worker down");
+    return known;
   }
 
   // Whether a worker with this capability can take the batch as it stands.
@@ -327,6 +378,7 @@ class BatchFabric::Impl {
   // ---- submit ----
   Result<SubmitOutcome> do_submit(const RequestMetadata& meta, TimePoint now,
                                   std::vector<BatchEvent>& ev) {
+    retire_finished();
     SubmitOutcome out;
     if (meta.descriptor.model.value.empty() || meta.descriptor.revision.value.empty()) {
       out.admission = AdmissionDecision::rejected;
@@ -361,8 +413,7 @@ class BatchFabric::Impl {
     }
 
     const auto& budget = policy_.constraints.budget;
-    bool oversized = (budget.max_requests != 0 && budget.max_requests < 1) ||
-        (budget.max_input_tokens != 0 && meta.tokens.input > budget.max_input_tokens) ||
+    bool oversized = (budget.max_input_tokens != 0 && meta.tokens.input > budget.max_input_tokens) ||
         (budget.max_output_tokens != 0 && meta.tokens.output > budget.max_output_tokens) ||
         (budget.max_work != 0 && meta.work.value > budget.max_work) ||
         (budget.max_memory_bytes != 0 && meta.memory_bytes > budget.max_memory_bytes);
@@ -428,13 +479,18 @@ class BatchFabric::Impl {
 
   TimePoint compute_allowed_wait(const BatchRec& b, TimePoint now) {
     TimePoint allowed = kNoDeadline;
-    if (policy_.constraints.global_max_wait_ns > 0)
-      allowed = std::min(allowed, policy_.constraints.global_max_wait_ns);
+    // The wait limits can be given in the constraints or in the wait policy;
+    // the shorter one holds.
+    for (const TimePoint limit : {policy_.constraints.global_max_wait_ns, policy_.wait.global_max_wait_ns}) {
+      if (limit > 0) allowed = std::min(allowed, limit);
+    }
     for (const auto& id : b.members) {
       auto* r = find_request(id);
       if (!r) continue;
-      auto it = policy_.wait.latency_max_wait_ns.find(r->meta.latency);
-      if (it != policy_.wait.latency_max_wait_ns.end()) allowed = std::min(allowed, it->second);
+      for (const auto* limits : {&policy_.wait.latency_max_wait_ns, &policy_.constraints.latency_waits_ns}) {
+        auto it = limits->find(r->meta.latency);
+        if (it != limits->end()) allowed = std::min(allowed, it->second);
+      }
       if (r->meta.deadline.has_deadline()) {
         TimePoint rem = r->meta.deadline.remaining(now);
         if (rem >= 0) allowed = std::min(allowed, rem);
@@ -455,6 +511,9 @@ class BatchFabric::Impl {
     b.accum.output_tokens += r->meta.tokens.output;
     b.accum.work += r->meta.work.value;
     b.accum.memory += r->meta.memory_bytes;
+    // The max-wait clock runs from the arrival of the member that has waited
+    // longest, also when it joins late.
+    b.formed_ns = std::min(b.formed_ns, r->submitted);
     r->state = RequestState::reserved;
     r->batch = b.id;
     r->in_waiting = false;
@@ -497,6 +556,7 @@ class BatchFabric::Impl {
     // Nothing in the bucket could be placed (every candidate is capped or
     // expired): there is no batch to form yet.
     if (b.members.empty()) { drop_forming(bid, true); return BatchId(); }
+    stats_.batches_formed++;
     b.allowed_wait_ns = compute_allowed_wait(b, now);
     // The max-wait clock starts when the batch began FORMING, i.e. the earliest
     // member arrival, not when the batch object was created this tick.
@@ -569,7 +629,9 @@ class BatchFabric::Impl {
     b->sealed_ns = now;
     for (auto m : b->members) {
       auto* r = find_request(m);
-      if (r && r->state == RequestState::reserved) r->state = RequestState::batched;
+      if (!r) continue;
+      if (r->state == RequestState::reserved) r->state = RequestState::batched;
+      if (now > r->submitted) stats_.total_wait_time_ns += static_cast<double>(now - r->submitted);
     }
     // Only this batch's own entry goes: a split-off batch shares its key with
     // the key's current forming batch.
@@ -597,6 +659,15 @@ class BatchFabric::Impl {
     if (!b.members.empty() && b.descriptor.model.value.empty()) {
       auto* r = find_request(b.members.front());
       if (r) b.descriptor = r->meta.descriptor;
+    }
+  }
+
+  // A member that already has its outcome (it was cancelled after the seal) is
+  // not reported again, so the outcome moves to the batch the member moves to.
+  static void take_outcomes(BatchRec& to, const BatchRec& from) {
+    for (auto m : to.members) {
+      auto it = from.outcomes.find(m);
+      if (it != from.outcomes.end()) to.outcomes[m] = it->second;
     }
   }
 
@@ -636,6 +707,7 @@ class BatchFabric::Impl {
       c.members.push_back(m);
     }
     recompute_accum(c);
+    take_outcomes(c, *b);
     b->children.push_back(child);
 
     if (b->state == BatchState::sealed) {
@@ -663,6 +735,8 @@ class BatchFabric::Impl {
         if (r) r->batch = firstid;
       }
       recompute_accum(f);
+      take_outcomes(f, *b);
+      if (report_) report_->split_batches.push_back(firstid);
       b->children.push_back(firstid);
       b->state = BatchState::superseded;
       sealed_order_.erase(std::remove(sealed_order_.begin(), sealed_order_.end(), bid), sealed_order_.end());
@@ -681,6 +755,7 @@ class BatchFabric::Impl {
            std::string(to_string(reason)));
     }
     stats_.batches_split++;
+    if (report_) report_->split_batches.push_back(child);
     return child;
   }
 
@@ -696,6 +771,16 @@ class BatchFabric::Impl {
     // A merged batch that no live worker could take would only be split again.
     const std::uint32_t max_sz = max_worker_batch_size();
     if (max_sz != 0 && total > max_sz) return false;
+    // Nor may merging give a tenant more of one batch than its share.
+    const std::uint32_t share = policy_.fairness.max_contribution_per_batch;
+    if (share != 0) {
+      for (const auto* members : {&a.members, &b.members}) {
+        for (auto m : *members) {
+          auto* r = find_request(m);
+          if (r && count_tenant(a, r->meta.tenant) + count_tenant(b, r->meta.tenant) > share) return false;
+        }
+      }
+    }
     return policy_.constraints.budget.allows_add(
         0, 0, 0, 0, 0, total,
         a.accum.input_tokens + b.accum.input_tokens,
@@ -714,10 +799,14 @@ class BatchFabric::Impl {
       if (r) r->batch = aid;
       a->members.push_back(m);
     }
-    for (auto p : b->parents) a->parents.push_back(p);
+    // Two halves of one batch can come together again; neither is then its own
+    // parent or child.
+    for (auto p : b->parents) if (p != aid) a->parents.push_back(p);
     a->parents.push_back(bid);
-    a->children.insert(a->children.end(), b->children.begin(), b->children.end());
+    for (auto c : b->children) if (c != aid) a->children.push_back(c);
     recompute_accum(*a);
+    take_outcomes(*a, *b);
+    a->formed_ns = std::min(a->formed_ns, b->formed_ns);
     b->state = BatchState::superseded;
     sealed_order_.erase(std::remove(sealed_order_.begin(), sealed_order_.end(), bid), sealed_order_.end());
     if (forming) {
@@ -731,6 +820,7 @@ class BatchFabric::Impl {
       if (stats_.forming_now > 0) stats_.forming_now--;
     }
     stats_.batches_merged++;
+    if (report_) report_->merges.push_back(MergeOutcome{{aid, bid}, aid, MergeReason::policy, "merged"});
     emit(ev, EventType::merge, RequestId(), aid, AttemptId(), TenantId(), "merged");
     return aid;
   }
@@ -827,24 +917,10 @@ class BatchFabric::Impl {
       // forms a new one once something can be placed.
       if (b->members.empty()) { drop_forming(bid, false); continue; }
       b->allowed_wait_ns = compute_allowed_wait(*b, now);
-      std::vector<BatchFormer::Candidate> remaining;
-      if (auto* bucket = current ? waiting_index_.bucket(b->key) : nullptr) {
-        for (auto m : *bucket) {
-          auto* r = find_request(m);
-          if (!r || !is_waiting_state(r->state)) continue;
-          BatchFormer::Candidate c;
-          c.request = m;
-          c.tenant = r->meta.tenant;
-          c.tokens = r->meta.tokens;
-          c.work = r->meta.work;
-          c.memory = r->meta.memory_bytes;
-          c.deadline = r->meta.deadline;
-          c.latency = r->meta.latency;
-          c.arrived_ns = r->submitted;
-          remaining.push_back(c);
-        }
-      }
-      auto decision = former_.decide(to_former_batch(*b), remaining, now);
+      // Whatever still waits after the fill cannot join this batch: it does not
+      // fit, or its tenant is at a limit that this very batch may be holding.
+      // Waiting for it could go on for ever, so it is no candidate.
+      auto decision = former_.decide(to_former_batch(*b), {}, now);
       if (decision.action == BatchFormer::Action::seal) to_seal.emplace_back(bid, decision.seal_reason);
     }
     for (const auto& item : to_seal) do_seal(item.first, item.second, now, ev);
@@ -936,8 +1012,7 @@ class BatchFabric::Impl {
       if (b->members.empty()) drop_forming(left, false);
       return Result<void>::success();
     }
-    if (b && (b->state == BatchState::sealed || b->state == BatchState::dispatched ||
-              b->state == BatchState::running)) {
+    if (b && (b->state == BatchState::sealed || is_in_flight(b->state))) {
       b->outcomes[id] = CompletionStatus::cancelled;
       r->state = RequestState::cancelled;
       release_placed(*r);
@@ -945,6 +1020,9 @@ class BatchFabric::Impl {
       stats_.cancelled++;
       emit(ev, EventType::cancel, id, b->id, r->current_attempt, r->meta.tenant,
            std::string(to_string(reason)) + " after seal");
+      // Nobody waits for this batch any more: an executor that can stop does.
+      auto run = local_runs_.find(b->id);
+      if (run != local_runs_.end() && all_members_reported(*b)) (void)run->second->cancel(b->id);
       return Result<void>::success();
     }
     return Result<void>::err(ErrorCode::invalid_state, "cannot cancel request in this state");
@@ -980,7 +1058,7 @@ class BatchFabric::Impl {
     waiting_index_.add(r->key, id);
     stats_.requests_retried++;
     emit(ev, EventType::retry, id, BatchId(), na, r->meta.tenant, "retry");
-    do_tick(now, ev);
+    // The next tick() forms and seals; it is what reports the sealed batches.
     return Result<AttemptId>::ok(na);
   }
 
@@ -1047,8 +1125,7 @@ class BatchFabric::Impl {
       b->state = BatchState::completed;
       b->completed_ns = now;
       stats_.batches_completed++;
-      auto& run = w->second.running;
-      run.erase(std::remove(run.begin(), run.end(), comp.batch), run.end());
+      w->second.completed++;
     } else {
       b->state = BatchState::partially_completed;
     }
@@ -1135,19 +1212,22 @@ class BatchFabric::Impl {
   }
 
   // ---- dispatch (in-process) ----
-  Result<BatchId> do_dispatch_and_run(const BatchId& bid, IExecutor& executor, TimePoint now,
-                                      std::vector<BatchEvent>& ev) {
+  // The execution itself lies between begin_local and finish_local and does not
+  // hold the lock: other threads keep submitting and cancelling meanwhile, and
+  // the executor may use the runtime itself.
+  Result<BatchExecution> begin_local(const BatchId& bid, IExecutor& executor, TimePoint now,
+                                     std::vector<BatchEvent>& ev) {
     auto* b = find_batch(bid);
-    if (!b) return Result<BatchId>::err(ErrorCode::not_found, "batch not found");
-    if (b->state != BatchState::sealed) return Result<BatchId>::err(ErrorCode::invalid_state, "batch not sealed");
+    if (!b) return Result<BatchExecution>::err(ErrorCode::not_found, "batch not found");
+    if (b->state != BatchState::sealed) return Result<BatchExecution>::err(ErrorCode::invalid_state, "batch not sealed");
     // Both checks come before anything runs: a batch is not executed for a
     // worker that cannot report on it, nor by one it does not fit.
     const WorkerId wid = executor.capability().worker;
     auto w = workers_.find(wid);
     if (w == workers_.end() || !w->second.live)
-      return Result<BatchId>::err(ErrorCode::stale_worker, "executor's worker is not registered");
+      return Result<BatchExecution>::err(ErrorCode::stale_worker, "executor's worker is not registered");
     if (!capability_allows(executor.capability(), *b))
-      return Result<BatchId>::err(ErrorCode::batch_too_large, "batch exceeds the executor's capability");
+      return Result<BatchExecution>::err(ErrorCode::batch_too_large, "batch exceeds the executor's capability");
     mark_dispatched(*b, wid, w->second.boot, now, ev);
 
     BatchExecution exec;
@@ -1157,14 +1237,25 @@ class BatchFabric::Impl {
       b->state = BatchState::completed;
       b->completed_ns = now;
       stats_.batches_completed++;
-      return Result<BatchId>::ok(b->id);
+      return Result<BatchExecution>::ok(std::move(exec));
     }
-
-    auto result = executor.execute(exec);
     b->state = BatchState::running;
     for (const auto& mw : exec.members) {
       auto* r = find_request(mw.request);
       if (r && r->state == RequestState::dispatched) r->state = RequestState::running;
+    }
+    local_runs_[bid] = &executor;
+    return Result<BatchExecution>::ok(std::move(exec));
+  }
+
+  Result<BatchId> finish_local(const BatchExecution& exec, Result<std::vector<MemberResult>> result,
+                               TimePoint now, std::vector<BatchEvent>& ev) {
+    local_runs_.erase(exec.batch);
+    auto* b = find_batch(exec.batch);
+    if (!b || b->generation != exec.generation || b->epoch != exec.epoch || !is_in_flight(b->state)) {
+      stats_.stale_rejections++;
+      emit(ev, EventType::stale_reject, RequestId(), exec.batch, AttemptId(), TenantId(), "batch taken back");
+      return Result<BatchId>::err(ErrorCode::stale_epoch, "the batch was taken back while it ran");
     }
     if (!result.ok()) {
       auto err = result.error();
@@ -1193,12 +1284,26 @@ class BatchFabric::Impl {
     comp.epoch = b->epoch;
     comp.generation = b->generation;
     comp.batch = b->id;
+    std::set<AttemptId> answered;
     for (auto& mr : results) {
+      answered.insert(mr.attempt);
       MemberCompletion mc;
       mc.request = mr.request;
       mc.attempt = mr.attempt;
       mc.status = CompletionStatus::success;
       mc.result = mr.output;
+      comp.members.push_back(std::move(mc));
+    }
+    // A member the executor said nothing about did not run. Left out of the
+    // report it would stay running for good.
+    for (const auto& mw : exec.members) {
+      if (answered.count(mw.attempt) != 0) continue;
+      MemberCompletion mc;
+      mc.request = mw.request;
+      mc.attempt = mw.attempt;
+      mc.status = CompletionStatus::retryable_failure;
+      mc.error_code = ErrorCode::internal;
+      mc.error_message = "the executor returned no result for this member";
       comp.members.push_back(std::move(mc));
     }
     auto cret = do_complete(comp, now, ev);
@@ -1244,6 +1349,7 @@ class BatchFabric::Impl {
     s.reserved_now = reserved;
     s.running_now = running;
     s.forming_now = stats_.forming_now;
+    for (const auto& kv : fairness_.served_all()) s.fairness_served[std::to_string(kv.first.value)] = kv.second;
     return s;
   }
 
@@ -1294,7 +1400,9 @@ class BatchFabric::Impl {
       pb.epoch = kv.second.epoch;
       pb.state = kv.second.state;
       pb.key = kv.second.key;
-      pb.members = kv.second.members;
+      for (auto m : kv.second.members) {
+        if (requests_.count(m) != 0) pb.members.push_back(m);  // not one that has been retired
+      }
       pb.used = kv.second.accum;
       pb.formed_ns = kv.second.formed_ns;
       pb.sealed_ns = kv.second.sealed_ns;
@@ -1312,7 +1420,11 @@ class BatchFabric::Impl {
     return rt;
   }
 
-  void load_persisted(const PersistedRuntime& rt) {
+  void load_persisted(PersistedRuntime rt, TimePoint now, std::vector<BatchEvent>& ev) {
+    rebase_times(rt, now);
+    local_runs_.clear();
+    sweep_at_ = 0;
+    stats_ = BatchStats{};
     epoch_ = rt.epoch;
     next_request_ = rt.next_request;
     next_batch_ = rt.next_batch;
@@ -1348,6 +1460,12 @@ class BatchFabric::Impl {
       rec.key = CompatibilityKey::build(pr.descriptor);
       rec.in_waiting = is_waiting_state(pr.state);
       if (rec.in_waiting) waiting_index_.add(rec.key, pr.id);
+      stats_.submitted++;
+      if (pr.state == RequestState::completed) { stats_.requests_completed++; stats_.total_work_completed += pr.work.value; }
+      else if (pr.state == RequestState::cancelled) stats_.cancelled++;
+      else if (pr.state == RequestState::expired) stats_.expired++;
+      else if (pr.state == RequestState::rejected) stats_.rejected++;
+      if (pr.state != RequestState::rejected) stats_.admitted++;
       requests_[pr.id] = std::move(rec);
     }
     for (const auto& pa : rt.attempts) {
@@ -1395,6 +1513,22 @@ class BatchFabric::Impl {
         stats_.forming_now++;
       }
       if (b.state == BatchState::sealed) sealed_order_.push_back(b.id);
+      if (b.state == BatchState::completed) stats_.batches_completed++;
+      // The outcomes are not in the file, but what they were follows from the
+      // members: one that finished here has its attempt's, and one that is now
+      // elsewhere was given up. A batch without them would never be complete.
+      if (!is_batch_terminal(b.state)) {
+        for (auto m : b.members) {
+          const auto* r = find_request(m);
+          if (!r) continue;
+          if (r->batch != b.id) {
+            b.outcomes[m] = CompletionStatus::stale;
+          } else if (is_request_terminal(r->state)) {
+            const auto* a = find_attempt(r->current_attempt);
+            b.outcomes[m] = a ? a->outcome : CompletionStatus::cancelled;
+          }
+        }
+      }
       batches_[pb.id] = std::move(b);
     }
     fairness_.reset();
@@ -1419,7 +1553,36 @@ class BatchFabric::Impl {
       fairness_.restore_served(rec.meta.tenant, served);
       rec.placed = true;
     }
+    // What ran inside the process that wrote the file ended with it, and so did
+    // what a worker ran that has restarted since.
+    for (auto& kv : batches_) {
+      BatchRec& b = kv.second;
+      if (!is_in_flight(b.state)) continue;
+      auto w = workers_.find(b.worker);
+      if (b.worker == WorkerId(0) || (w != workers_.end() && w->second.boot != b.boot))
+        revoke_batch(b, now, ev, "recovered");
+    }
     recovered_ = true;
+  }
+
+  // The times in a file are those of a monotonic clock, which starts over with
+  // the machine. When the file is ahead of the clock, its times are moved so
+  // that the newest is now; the waits and deadlines in it then keep their
+  // length instead of lying in a far future.
+  static void rebase_times(PersistedRuntime& rt, TimePoint now) {
+    TimePoint newest = 0;
+    for (const auto& r : rt.requests) newest = std::max(newest, r.submitted_ns);
+    for (const auto& a : rt.attempts) newest = std::max({newest, a.started, a.completed});
+    for (const auto& b : rt.batches) newest = std::max({newest, b.formed_ns, b.sealed_ns, b.dispatched_ns, b.completed_ns});
+    if (newest <= now) return;
+    const TimePoint back = newest - now;
+    const auto move = [back](TimePoint& t) { if (t != 0) t -= back; };
+    for (auto& r : rt.requests) {
+      move(r.submitted_ns);
+      if (r.deadline.has_deadline()) r.deadline.absolute_ns = std::max<TimePoint>(r.deadline.absolute_ns - back, 1);
+    }
+    for (auto& a : rt.attempts) { move(a.started); move(a.completed); }
+    for (auto& b : rt.batches) { move(b.formed_ns); move(b.sealed_ns); move(b.dispatched_ns); move(b.completed_ns); }
   }
 };
 
@@ -1439,6 +1602,19 @@ Result<void> BatchFabric::register_worker(const WorkerId& worker, const WorkerBo
     impl_->do_register_worker(worker, boot, cap, impl_->clock_->now(), ev);
   }
   for (const auto& e : ev) impl_->events_->emit(e);
+  return Result<void>::success();
+}
+
+Result<void> BatchFabric::worker_down(const WorkerId& worker, const WorkerBootId& boot, TimePoint now) {
+  TimePoint t = resolve_now(impl_->clock_, now);
+  std::vector<BatchEvent> ev;
+  bool known = false;
+  {
+    std::lock_guard<std::mutex> g(impl_->mu_);
+    known = impl_->do_worker_down(worker, boot, t, ev);
+  }
+  for (const auto& e : ev) impl_->events_->emit(e);
+  if (!known) return Result<void>::err(ErrorCode::not_found, "worker not known under this boot");
   return Result<void>::success();
 }
 
@@ -1539,7 +1715,9 @@ FormationReport BatchFabric::tick(TimePoint now) {
   {
     std::lock_guard<std::mutex> g(impl_->mu_);
     std::vector<BatchId> before = impl_->sealed_order_;
+    impl_->report_ = &rep;
     impl_->do_tick(t, ev);
+    impl_->report_ = nullptr;
     for (auto bid : impl_->sealed_order_) {
       if (std::find(before.begin(), before.end(), bid) == before.end())
         rep.sealed_batches.push_back(bid);
@@ -1552,12 +1730,29 @@ FormationReport BatchFabric::tick(TimePoint now) {
 
 Result<BatchId> BatchFabric::dispatch_and_run(const BatchId& batch, IExecutor& executor,
                                               TimePoint now) {
-  TimePoint t = resolve_now(impl_->clock_, now);
   std::vector<BatchEvent> ev;
+  Result<BatchExecution> begun;
+  {
+    std::lock_guard<std::mutex> g(impl_->mu_);
+    begun = impl_->begin_local(batch, executor, resolve_now(impl_->clock_, now), ev);
+  }
+  for (const auto& e : ev) impl_->events_->emit(e);
+  ev.clear();
+  if (!begun.ok()) return Result<BatchId>::err(begun.error());
+  const BatchExecution exec = begun.move_value();
+  if (exec.members.empty()) return Result<BatchId>::ok(exec.batch);
+  Result<std::vector<MemberResult>> result;
+  try {
+    result = executor.execute(exec);
+  } catch (const std::exception& e) {
+    result = Result<std::vector<MemberResult>>::err(ErrorCode::internal, std::string("the executor threw: ") + e.what());
+  } catch (...) {
+    result = Result<std::vector<MemberResult>>::err(ErrorCode::internal, "the executor threw");
+  }
   Result<BatchId> r;
   {
     std::lock_guard<std::mutex> g(impl_->mu_);
-    r = impl_->do_dispatch_and_run(batch, executor, t, ev);
+    r = impl_->finish_local(exec, std::move(result), resolve_now(impl_->clock_, now), ev);
   }
   for (const auto& e : ev) impl_->events_->emit(e);
   return r;
@@ -1584,6 +1779,11 @@ void BatchFabric::expire(TimePoint now) {
     impl_->expire_locked(t, ev);
   }
   for (const auto& e : ev) impl_->events_->emit(e);
+}
+
+std::vector<BatchId> BatchFabric::sealed() const {
+  std::lock_guard<std::mutex> g(impl_->mu_);
+  return impl_->sealed_order_;
 }
 
 BatchStats BatchFabric::stats() const {
@@ -1627,8 +1827,8 @@ BatchSnapshot BatchFabric::snapshot() const {
     e.worker = kv.first;
     e.boot = kv.second.boot;
     e.live = kv.second.live;
-    e.active_batch_count = static_cast<std::uint32_t>(kv.second.running.size());
-    e.completed_batches = 0;
+    e.active_batch_count = impl_->active_batches(kv.first, kv.second.boot);
+    e.completed_batches = kv.second.completed;
     snap.workers.push_back(std::move(e));
   }
   return snap;
@@ -1661,6 +1861,20 @@ ExplainResult BatchFabric::explain(const RequestId& id) const {
                                "shape/executor contract)"});
       r.entries.push_back({"batch", "batch state=" + std::string(to_string(b->state)) +
                                         " members=" + std::to_string(b->members.size())});
+      if (b->state != BatchState::forming && b->state != BatchState::cancelled)
+        r.entries.push_back({"seal", "sealed because " + std::string(to_string(b->seal_reason))});
+      for (const auto& p : b->parents) {
+        auto* source = impl_->find_batch(p);
+        const bool halved = source && std::find(source->children.begin(), source->children.end(), b->id) != source->children.end();
+        r.entries.push_back({halved ? "split" : "merge", (halved ? "split from batch=" : "merged with batch=") + p.string()});
+      }
+      if (!is_batch_terminal(b->state)) {
+        for (const auto& kv : impl_->workers_) {
+          const char* verdict = !kv.second.live ? "ineligible: not connected"
+              : !Impl::capability_allows(kv.second.cap, *b) ? "ineligible: the batch exceeds its capability" : "eligible";
+          r.entries.push_back({"worker", "worker=" + std::to_string(kv.first.value) + " " + verdict});
+        }
+      }
     }
   }
   for (const auto& kv : impl_->batches_) {
@@ -1703,8 +1917,8 @@ std::vector<WorkerSnapshotEntry> BatchFabric::worker_list() const {
     e.worker = kv.first;
     e.boot = kv.second.boot;
     e.live = kv.second.live;
-    e.active_batch_count = static_cast<std::uint32_t>(kv.second.running.size());
-    e.completed_batches = 0;
+    e.active_batch_count = impl_->active_batches(kv.first, kv.second.boot);
+    e.completed_batches = kv.second.completed;
     out.push_back(std::move(e));
   }
   return out;
@@ -1740,11 +1954,15 @@ Result<void> BatchFabric::persist_to(const std::string& path) const {
 }
 
 Result<void> BatchFabric::recover_from(const std::string& path) {
-  std::lock_guard<std::mutex> g(impl_->mu_);
   PersistenceStore store;
   auto rt = store.load(path);
   if (!rt.ok()) return Result<void>::err(rt.error().code(), rt.error().message());
-  impl_->load_persisted(rt.move_value());
+  std::vector<BatchEvent> ev;
+  {
+    std::lock_guard<std::mutex> g(impl_->mu_);
+    impl_->load_persisted(rt.move_value(), impl_->clock_->now(), ev);
+  }
+  for (const auto& e : ev) impl_->events_->emit(e);
   return Result<void>::success();
 }
 

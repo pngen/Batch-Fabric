@@ -14,7 +14,7 @@ namespace batch_fabric {
 struct MemberCompletion {
   RequestId request;
   AttemptId attempt;
-  CompletionStatus status;
+  CompletionStatus status = CompletionStatus::retryable_failure;  // until an outcome is set
   std::string result;      // opaque result payload on success
   ErrorCode error_code = ErrorCode::ok;
   std::string error_message;

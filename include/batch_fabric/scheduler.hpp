@@ -23,15 +23,16 @@ struct BatchFabricConfig {
   std::shared_ptr<Clock> clock;        // default RealMonotonicClock
   std::uint64_t seed = 0;
   TimePoint start_time_ns = 0;
-  bool enable_persistence = false;
-  std::string persistence_path;
+  // About how many finished requests, and finished batches, stay available for
+  // inspection; the oldest are dropped first. 0 keeps all of them.
+  std::size_t max_finished_records = 100000;
   std::shared_ptr<EventSink> events;   // default NullEventSink
 };
 
 struct SubmitOutcome {
   RequestId request;
   AttemptId attempt;
-  AdmissionDecision admission;
+  AdmissionDecision admission = AdmissionDecision::rejected;
   std::string reason;
 };
 
@@ -44,6 +45,10 @@ class BatchFabric {
 
   Result<void> register_worker(const WorkerId& worker, const WorkerBootId& boot,
                                const ExecutorCapability& cap);
+  // The worker's connection ended or it stopped answering: it is offered
+  // nothing more, and the members it was running get a new attempt.
+  Result<void> worker_down(const WorkerId& worker, const WorkerBootId& boot, TimePoint now = -1);
+
   Result<SubmitOutcome> submit(const RequestMetadata& meta, TimePoint now = -1);
   Result<void> cancel(const RequestId& request, CancellationReason reason, TimePoint now = -1);
   Result<void> complete(const BatchCompletion& completion, TimePoint now = -1);
@@ -52,6 +57,9 @@ class BatchFabric {
   Result<BatchId> merge(const BatchId& a, const BatchId& b, MergeReason reason, TimePoint now = -1);
   Result<AttemptId> retry(const RequestId& request, TimePoint now = -1);
   FormationReport tick(TimePoint now = -1);
+  // Runs a sealed batch on an executor in this process. The executor runs
+  // without any lock held; when every member is cancelled meanwhile, its
+  // cancel() is called, from the cancelling thread.
   Result<BatchId> dispatch_and_run(const BatchId& batch, IExecutor& executor, TimePoint now = -1);
 
   // Distributed dispatch: mark a sealed batch dispatched to a worker and
@@ -66,6 +74,8 @@ class BatchFabric {
   ExplainResult explain(const RequestId& request) const;
   std::vector<RequestId> waiting() const;
   std::vector<BatchId> batches() const;
+  // The sealed batches that have not been dispatched yet, oldest first.
+  std::vector<BatchId> sealed() const;
   std::vector<WorkerSnapshotEntry> worker_list() const;
   std::size_t count_in_state(RequestState s) const;
 

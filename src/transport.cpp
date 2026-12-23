@@ -8,16 +8,23 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
+#endif
 using SocketHandle = SOCKET;
+using SocketLength = int;
+constexpr int kSendFlags = 0;
 constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
 #else
 #include <arpa/inet.h>
 #include <cerrno>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 using SocketHandle = int;
+using SocketLength = socklen_t;
+constexpr int kSendFlags = MSG_NOSIGNAL;  // a peer that left is an error, not a signal
 constexpr SocketHandle kInvalidSocket = -1;
 #endif
 
@@ -27,12 +34,11 @@ namespace {
 
 bool ensure_wsa() {
 #ifdef _WIN32
-  static bool init = false;
-  if (init) return true;
-  WSADATA d;
-  if (WSAStartup(MAKEWORD(2, 2), &d) != 0) return false;
-  init = true;
-  return true;
+  static const bool ready = [] {
+    WSADATA d;
+    return WSAStartup(MAKEWORD(2, 2), &d) == 0;
+  }();
+  return ready;
 #else
   return true;
 #endif
@@ -53,7 +59,7 @@ void set_last_error(Error& err, ErrorCode code, const std::string& msg) {
 int recv_all(SocketHandle s, std::uint8_t* buf, int n) {
   int got = 0;
   while (got < n) {
-    int r = ::recv(s, reinterpret_cast<char*>(buf + got), n - got, 0);
+    int r = static_cast<int>(::recv(s, reinterpret_cast<char*>(buf + got), n - got, 0));
     if (r == 0) return 0;
     if (r < 0) {
 #ifdef _WIN32
@@ -71,7 +77,7 @@ int recv_all(SocketHandle s, std::uint8_t* buf, int n) {
 int send_all(SocketHandle s, const std::uint8_t* buf, int n) {
   int sent = 0;
   while (sent < n) {
-    int r = ::send(s, reinterpret_cast<const char*>(buf + sent), n - sent, 0);
+    int r = static_cast<int>(::send(s, reinterpret_cast<const char*>(buf + sent), n - sent, kSendFlags));
     if (r < 0) {
 #ifdef _WIN32
       if (WSAGetLastError() == WSAEINTR) continue;
@@ -214,6 +220,31 @@ void Channel::close() {
   valid_ = false;
 }
 
+void Channel::interrupt() {
+  if (!valid_ || handle_ == nullptr) return;
+  SocketHandle s = static_cast<SocketHandle>(reinterpret_cast<std::intptr_t>(handle_));
+#ifdef _WIN32
+  // shutdown() only fails later calls here; a blocked one has to be cancelled.
+  ::shutdown(s, SD_BOTH);
+  ::CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
+#else
+  ::shutdown(s, SHUT_RDWR);
+#endif
+}
+
+bool Channel::set_send_timeout(int milliseconds) {
+  if (!valid_ || handle_ == nullptr) return false;
+  SocketHandle s = static_cast<SocketHandle>(reinterpret_cast<std::intptr_t>(handle_));
+#ifdef _WIN32
+  const DWORD value = static_cast<DWORD>(milliseconds);
+#else
+  timeval value{};
+  value.tv_sec = milliseconds / 1000;
+  value.tv_usec = (milliseconds % 1000) * 1000;
+#endif
+  return ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&value), sizeof(value)) == 0;
+}
+
 bool Channel::valid() const { return valid_ && handle_ != nullptr; }
 
 Server::Server() : handle_(nullptr), valid_(false), port_(0) {}
@@ -230,11 +261,16 @@ bool Server::bind(std::uint16_t port, Error& err) {
     return false;
   }
   int opt = 1;
+#ifdef _WIN32
+  // SO_REUSEADDR on Windows would let a second server take over the port.
+  ::setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&opt), sizeof(opt));
+#else
   ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+#endif
   sockaddr_in addr;
   std::memset(&addr, 0, sizeof(addr));
   addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   addr.sin_port = htons(port);
   if (::bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
     close_socket(s);
@@ -247,7 +283,7 @@ bool Server::bind(std::uint16_t port, Error& err) {
     return false;
   }
   sockaddr_in actual;
-  int alen = sizeof(actual);
+  SocketLength alen = sizeof(actual);
   if (getsockname(s, reinterpret_cast<sockaddr*>(&actual), &alen) == 0) {
     port_ = ntohs(actual.sin_port);
   } else {
@@ -265,7 +301,7 @@ Channel* Server::accept(Error& err) {
   }
   SocketHandle ls = static_cast<SocketHandle>(reinterpret_cast<std::intptr_t>(handle_));
   sockaddr_in cli;
-  int clen = sizeof(cli);
+  SocketLength clen = sizeof(cli);
   SocketHandle s = ::accept(ls, reinterpret_cast<sockaddr*>(&cli), &clen);
   if (s == kInvalidSocket) {
     set_last_error(err, ErrorCode::transport_failure, "accept failed");

@@ -27,6 +27,15 @@ __global__ void sum_kernel(const float* data, int n, float* out) {
   if (i < n) atomicAdd(out, data[i]);
 }
 
+// Device memory of one execution, released however the execution ends.
+struct DeviceBuffer {
+  float* data = nullptr;
+  DeviceBuffer() = default;
+  DeviceBuffer(const DeviceBuffer&) = delete;
+  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+  ~DeviceBuffer() { if (data != nullptr) cudaFree(data); }
+};
+
 std::uint64_t cap_elems(std::uint64_t work) {
   // Prefill-like work is large; decode-like is small. Bound to a safe value so
   // the accelerator is never exhausted.
@@ -86,11 +95,14 @@ Result<std::vector<MemberResult>> CudaExecutor::execute(const BatchExecution& ba
     host_results.push_back(static_cast<float>(sum));
   }
 
-  float* d_data = nullptr;
-  float* d_out = nullptr;
-  CUDA_CHECK(cudaMalloc(&d_data, sizeof(float) * static_cast<std::size_t>(total)));
+  if (batch.members.empty()) return Result<std::vector<MemberResult>>::ok({});
+  CUDA_CHECK(cudaSetDevice(device_));
+  DeviceBuffer data_buffer, out_buffer;
+  CUDA_CHECK(cudaMalloc(&data_buffer.data, sizeof(float) * static_cast<std::size_t>(total)));
   std::size_t n_out = batch.members.size();
-  CUDA_CHECK(cudaMalloc(&d_out, sizeof(float) * n_out));
+  CUDA_CHECK(cudaMalloc(&out_buffer.data, sizeof(float) * n_out));
+  float* const d_data = data_buffer.data;
+  float* const d_out = out_buffer.data;
 
   std::vector<float> host_data(static_cast<std::size_t>(total));
   for (std::size_t m = 0; m < batch.members.size(); ++m) {
@@ -124,8 +136,6 @@ Result<std::vector<MemberResult>> CudaExecutor::execute(const BatchExecution& ba
     float hv = host_results[m];
     float tol = 0.001f * std::max(1.0f, std::fabs(hv));
     if (std::isnan(dv) || std::isnan(hv) || std::fabs(dv - hv) > tol) {
-      CUDA_CHECK(cudaFree(d_data));
-      CUDA_CHECK(cudaFree(d_out));
       std::string msg = "CUDA result mismatch for member " + std::to_string(m) +
                         " (device=" + std::to_string(dv) + " host=" + std::to_string(hv) + ")";
       return Result<std::vector<MemberResult>>::err(ErrorCode::internal, msg);
@@ -139,8 +149,6 @@ Result<std::vector<MemberResult>> CudaExecutor::execute(const BatchExecution& ba
     results.push_back(std::move(mr));
   }
 
-  CUDA_CHECK(cudaFree(d_data));
-  CUDA_CHECK(cudaFree(d_out));
   return Result<std::vector<MemberResult>>::ok(std::move(results));
 }
 

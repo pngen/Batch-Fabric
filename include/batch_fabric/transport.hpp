@@ -49,6 +49,11 @@ class Channel {
   bool recv(FrameMessage& msg, Error& err);  // blocking until a frame arrives
   void close();
   bool valid() const;
+  // Ends the connection. Unlike close() it may be called while another thread
+  // is in send() or recv(), which then fails.
+  void interrupt();
+  // A send that makes no progress for this long fails.
+  bool set_send_timeout(int milliseconds);
 
   friend class Server;
 
@@ -67,6 +72,8 @@ class Server {
   Server(const Server&) = delete;
   Server& operator=(const Server&) = delete;
 
+  // Listens on the loopback address: the protocol has no authentication, so
+  // it is not offered to the network.
   bool bind(std::uint16_t port, Error& err);
   Channel* accept(Error& err);  // returns a heap channel, or nullptr
   void close();

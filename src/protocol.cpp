@@ -25,6 +25,11 @@ void write_desc(ByteWriter& w, const ModelDescriptor& d) {
   for (const auto& e : d.extensions) w.string(e);
 }
 
+// A value outside its enumeration is a malformed message. Accepted, it would
+// match no case where it is used, and no state file could be read with it.
+bool known(std::uint8_t v, std::uint8_t last) { return v <= last; }
+bool known_or_unset(std::uint8_t v, std::uint8_t last) { return v <= last || v == 255; }
+
 bool read_desc(ByteReader& r, ModelDescriptor& d) {
   std::uint8_t ver;
   if (!r.u8(ver) || ver != 1) return false;
@@ -33,6 +38,9 @@ bool read_desc(ByteReader& r, ModelDescriptor& d) {
     return false;
   std::uint8_t phase, dtype, backend, mode, dbackend;
   if (!r.u8(phase) || !r.u8(dtype) || !r.u8(backend) || !r.u8(mode) || !r.u8(dbackend)) return false;
+  if (!known(phase, 1) || !known_or_unset(dtype, 4) || !known_or_unset(backend, 4) || !known_or_unset(mode, 2) ||
+      !known_or_unset(dbackend, 4))
+    return false;
   std::uint32_t cmaj, cmin;
   std::uint64_t mem;
   if (!r.u32(cmaj) || !r.u32(cmin) || !r.u64(mem)) return false;
@@ -80,6 +88,7 @@ bool read_cap(ByteReader& r, ExecutorCapability& c) {
   if (!r.u64(wv) || !r.u8(backend) || !r.u8(db) || !r.u32(cmaj) || !r.u32(cmin) || !r.u64(minmem) ||
       !r.u32(maxb) || !r.u64(maxt) || !r.u64(maxw) || !r.u64(maxmem) || !r.u8(canc))
     return false;
+  if (!known_or_unset(backend, 4) || !known_or_unset(db, 4)) return false;
   c.worker = WorkerId(wv);
   c.backend = static_cast<Backend>(backend);
   c.device.backend = static_cast<Backend>(db);
@@ -121,6 +130,7 @@ bool read_meta(ByteReader& r, RequestMetadata& m) {
   if (!r.u64(tin) || !r.u64(tout) || !r.u64(tw) || !r.u64(mem) || !r.i64(dl) || !r.u8(lat) ||
       !r.u8(pri))
     return false;
+  if (!known(lat, 4) || !known(pri, 3)) return false;
   m.tokens.input = tin;
   m.tokens.output = tout;
   m.work.value = tw;
@@ -194,6 +204,7 @@ bool read_compl(ByteReader& r, BatchCompletion& c) {
     if (!r.id(mc.request) || !r.id(mc.attempt) || !r.u8(status) || !r.string(mc.result) ||
         !r.u32(ec) || !r.string(mc.error_message))
       return false;
+    if (!known(status, 6) || ec > static_cast<std::uint32_t>(ErrorCode::internal)) return false;
     mc.status = static_cast<CompletionStatus>(status);
     mc.error_code = static_cast<ErrorCode>(ec);
     c.members.push_back(std::move(mc));
@@ -243,6 +254,7 @@ bool decode_submit_resp(const std::vector<std::uint8_t>& b, WireSubmitResp& m) {
   std::uint8_t adm;
   if (!r.id(m.request) || !r.id(m.attempt) || !r.u8(adm) || !r.string(m.reason) || !r.id(m.batch))
     return false;
+  if (!known(adm, 5)) return false;
   m.admission = static_cast<AdmissionDecision>(adm);
   return ok_reader(r);
 }
@@ -281,6 +293,7 @@ bool decode_ack(const std::vector<std::uint8_t>& b, WireAck& m) {
   std::uint8_t ok;
   std::uint32_t code;
   if (!r.u8(ok) || !r.u32(code) || !r.string(m.message)) return false;
+  if (code > static_cast<std::uint32_t>(ErrorCode::internal)) return false;
   m.ok = ok != 0;
   m.code = static_cast<ErrorCode>(code);
   return ok_reader(r);
@@ -364,6 +377,7 @@ bool decode_cancel(const std::vector<std::uint8_t>& b, WireCancel& m) {
   ByteReader r(b.data(), b.size());
   std::uint8_t reason;
   if (!r.id(m.request) || !r.u8(reason)) return false;
+  if (!known(reason, 5)) return false;
   m.reason = static_cast<CancellationReason>(reason);
   return ok_reader(r);
 }
